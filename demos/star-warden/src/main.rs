@@ -29,6 +29,7 @@ struct Foe {
     x: i32,
     y: i32,
     phase: u8,
+    spawn_wait: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -298,23 +299,41 @@ fn save_hi_score(score: u32) {
     sram_write32(4, score);
 }
 
-fn spawn_wave(wave: u32, foes: &mut [Foe; 8]) {
+fn spawn_wave(wave: u32, px: i32, py: i32, foes: &mut [Foe; 8]) {
     for f in foes.iter_mut() {
         f.active = false;
     }
     if wave.is_multiple_of(3) {
-        // Boss wave!
-        foes[0] = Foe { active: true, kind: 1, hp: 18 + wave as i32 * 4, x: 120 * 256, y: 40 * 256, phase: 0 };
+        // Boss wave: spawns at opposite half of arena with a warp-in telegraph
+        let by = if py > 80 * 256 { 34 * 256 } else { 126 * 256 };
+        foes[0] = Foe {
+            active: true,
+            kind: 1,
+            hp: 10 + wave as i32 * 2,
+            x: 120 * 256,
+            y: by,
+            phase: 0,
+            spawn_wait: 40,
+        };
     } else {
-        let count = (3 + wave as usize).min(8);
+        let count = (2 + wave as usize).min(7);
+        let drone_hp = 1 + (wave as i32 / 3).min(2);
         for (i, f) in foes.iter_mut().enumerate().take(count) {
             let ang = ((i * 256) / count) as u8;
+            let mut fx = (120 + ((cos256(ang) * 94) >> 8)).clamp(20, 220) * 256;
+            let mut fy = (82 + ((sin256(ang) * 58) >> 8)).clamp(24, 140) * 256;
+            // Never spawn on top of the player
+            if (fx - px).abs() < 64 * 256 && (fy - py).abs() < 52 * 256 {
+                fx = if px < 120 * 256 { 212 * 256 } else { 28 * 256 };
+                fy = if py < 82 * 256 { 136 * 256 } else { 28 * 256 };
+            }
             f.active = true;
             f.kind = 0;
-            f.hp = 2 + (wave as i32 / 2);
-            f.x = (120 + ((cos256(ang) * 76) >> 8)) * 256;
-            f.y = (80 + ((sin256(ang) * 48) >> 8)) * 256;
+            f.hp = drone_hp;
+            f.x = fx;
+            f.y = fy;
             f.phase = ang;
+            f.spawn_wait = 36;
         }
     }
 }
@@ -336,7 +355,7 @@ pub extern "C" fn __gba_main() -> ! {
     let mut hi_score = load_hi_score();
     let mut score = 0u32;
     let mut wave = 1u32;
-    let mut hp = 5i32;
+    let mut hp = 8i32;
 
     let mut px = 120 * 256i32;
     let mut py = 112 * 256i32;
@@ -344,10 +363,11 @@ pub extern "C" fn __gba_main() -> ! {
     let mut aim_dy = -1i32;
     let mut fire_cd = 0u8;
     let mut dash_timer = 0u8;
+    let mut dash_cd = 0u8;
     let mut invuln = 0u8;
 
-    let mut bolts = [Bolt { active: false, x: 0, y: 0, vx: 0, vy: 0 }; 6];
-    let mut foes = [Foe { active: false, kind: 0, hp: 0, x: 0, y: 0, phase: 0 }; 8];
+    let mut bolts = [Bolt { active: false, x: 0, y: 0, vx: 0, vy: 0 }; 8];
+    let mut foes = [Foe { active: false, kind: 0, hp: 0, x: 0, y: 0, phase: 0, spawn_wait: 0 }; 8];
     let mut levels = [0u8; 6];
     let mut mute_mask = 0u8;
     let mut cursor = 0usize;
@@ -390,11 +410,14 @@ pub extern "C" fn __gba_main() -> ! {
                     screen = Screen::Play;
                     score = 0;
                     wave = 1;
-                    hp = 5;
+                    hp = 8;
                     px = 120 * 256;
                     py = 112 * 256;
-                    bolts = [Bolt { active: false, x: 0, y: 0, vx: 0, vy: 0 }; 6];
-                    spawn_wave(wave, &mut foes);
+                    dash_timer = 0;
+                    dash_cd = 0;
+                    invuln = 30;
+                    bolts = [Bolt { active: false, x: 0, y: 0, vx: 0, vy: 0 }; 8];
+                    spawn_wave(wave, px, py, &mut foes);
                 } else if (pressed & KEY_SELECT) != 0 {
                     clear_hud();
                     hide_all_sprites();
@@ -454,7 +477,7 @@ pub extern "C" fn __gba_main() -> ! {
                     continue;
                 }
 
-                let spd = if dash_timer > 0 { 520 } else { 290 };
+                let spd = if dash_timer > 0 { 560 } else { 320 };
                 let mut mx = 0i32;
                 let mut my = 0i32;
                 if (held & KEY_LEFT) != 0 {
@@ -473,29 +496,43 @@ pub extern "C" fn __gba_main() -> ! {
                     aim_dx = mx;
                     aim_dy = my;
                 }
-                px = (px + mx * spd).clamp(16 * 256, 224 * 256);
-                py = (py + my * spd).clamp(20 * 256, 144 * 256);
+                let move_spd = if mx != 0 && my != 0 { (spd * 181) >> 8 } else { spd };
+                px = (px + mx * move_spd).clamp(16 * 256, 224 * 256);
+                py = (py + my * move_spd).clamp(20 * 256, 144 * 256);
 
                 mmio_write16(BG1HOFS, (px >> 9) as u16);
                 mmio_write16(BG1VOFS, (py >> 9) as u16);
 
-                if (pressed & KEY_B) != 0 && dash_timer == 0 {
-                    dash_timer = 18;
-                    invuln = 22;
+                if (pressed & KEY_B) != 0 && dash_cd == 0 {
+                    dash_timer = 30;
+                    dash_cd = 42;
+                    invuln = invuln.max(36);
                 }
                 dash_timer = dash_timer.saturating_sub(1);
+                dash_cd = dash_cd.saturating_sub(1);
                 invuln = invuln.saturating_sub(1);
                 fire_cd = fire_cd.saturating_sub(1);
 
                 if (held & KEY_A) != 0 && fire_cd == 0 {
-                    if let Some(b) = bolts.iter_mut().find(|b| !b.active) {
-                        b.active = true;
-                        b.x = px;
-                        b.y = py;
-                        b.vx = aim_dx * 900;
-                        b.vy = aim_dy * 900;
-                        fire_cd = 7;
-                        // Laser pew on Ch1
+                    // Main shot + subtle spread shot from Wave 2 onward
+                    let spreads: &[(i32, i32)] = if wave >= 2 {
+                        &[(0, 0), (-aim_dy * 220, aim_dx * 220)]
+                    } else {
+                        &[(0, 0)]
+                    };
+                    let mut fired = false;
+                    for &(sx_v, sy_v) in spreads {
+                        if let Some(b) = bolts.iter_mut().find(|b| !b.active) {
+                            b.active = true;
+                            b.x = px;
+                            b.y = py;
+                            b.vx = aim_dx * 1250 + sx_v;
+                            b.vy = aim_dy * 1250 + sy_v;
+                            fired = true;
+                        }
+                    }
+                    if fired {
+                        fire_cd = 5;
                         mmio_write16(SOUND1CNT_L, 0x007B);
                         mmio_write16(SOUND1CNT_H, 0xC180);
                         mmio_write16(SOUND1CNT_X, 0x8740);
@@ -508,7 +545,7 @@ pub extern "C" fn __gba_main() -> ! {
                     }
                     b.x += b.vx;
                     b.y += b.vy;
-                    if !(8 * 256..=232 * 256).contains(&b.x) || !(12 * 256..=152 * 256).contains(&b.y) {
+                    if !(6 * 256..=234 * 256).contains(&b.x) || !(10 * 256..=154 * 256).contains(&b.y) {
                         b.active = false;
                     }
                 }
@@ -520,15 +557,22 @@ pub extern "C" fn __gba_main() -> ! {
                     }
                     any_alive = true;
                     f.phase = f.phase.wrapping_add(2);
-                    let dx = (px - f.x).signum();
-                    let dy = (py - f.y).signum();
-                    let fspd = if f.kind == 1 { 120 } else { 150 + (wave as i32 * 10).min(120) };
-                    f.x += dx * fspd + (cos256(f.phase) >> 2);
-                    f.y += dy * fspd + (sin256(f.phase) >> 2);
+                    if f.spawn_wait > 0 {
+                        f.spawn_wait -= 1;
+                    } else {
+                        let dx = (px - f.x).signum();
+                        let dy = (py - f.y).signum();
+                        let mut fspd = if f.kind == 1 { 55 } else { 62 + (wave as i32 * 5).min(55) };
+                        if dx != 0 && dy != 0 {
+                            fspd = (fspd * 181) >> 8;
+                        }
+                        f.x = (f.x + dx * fspd + (cos256(f.phase) >> 3)).clamp(14 * 256, 226 * 256);
+                        f.y = (f.y + dy * fspd + (sin256(f.phase) >> 3)).clamp(18 * 256, 146 * 256);
+                    }
 
-                    let hit_r = if f.kind == 1 { 18 * 256 } else { 11 * 256 };
+                    let shot_r = if f.kind == 1 { 24 * 256 } else { 16 * 256 };
                     for b in &mut bolts {
-                        if b.active && (b.x - f.x).abs() < hit_r && (b.y - f.y).abs() < hit_r {
+                        if b.active && (b.x - f.x).abs() < shot_r && (b.y - f.y).abs() < shot_r {
                             b.active = false;
                             f.hp -= 1;
                             if f.hp <= 0 {
@@ -545,9 +589,22 @@ pub extern "C" fn __gba_main() -> ! {
                         }
                     }
 
-                    if f.active && invuln == 0 && (px - f.x).abs() < hit_r && (py - f.y).abs() < hit_r {
+                    // Active phase-shield zaps drones on contact!
+                    if f.active && dash_timer > 0 && f.kind == 0 && (px - f.x).abs() < 18 * 256 && (py - f.y).abs() < 18 * 256 {
+                        f.active = false;
+                        score += 100;
+                        if score > hi_score {
+                            hi_score = score;
+                            save_hi_score(hi_score);
+                        }
+                        mmio_write16(SOUND4CNT_L, 0xF200);
+                        mmio_write16(SOUND4CNT_H, 0x8035);
+                    }
+
+                    let hurt_r = if f.kind == 1 { 14 * 256 } else { 8 * 256 };
+                    if f.active && f.spawn_wait == 0 && invuln == 0 && (px - f.x).abs() < hurt_r && (py - f.y).abs() < hurt_r {
                         hp -= 1;
-                        invuln = 45;
+                        invuln = 75;
                         if hp <= 0 {
                             clear_hud();
                             hide_all_sprites();
@@ -562,8 +619,10 @@ pub extern "C" fn __gba_main() -> ! {
                 }
 
                 if !any_alive {
+                    let heal = if wave.is_multiple_of(3) { 2 } else { 1 };
+                    hp = (hp + heal).min(8);
                     wave += 1;
-                    spawn_wave(wave, &mut foes);
+                    spawn_wave(wave, px, py, &mut foes);
                 }
 
                 // Render player + semi-transparent shield + bolts + foes
@@ -589,8 +648,8 @@ pub extern "C" fn __gba_main() -> ! {
                 }
 
                 for (i, f) in foes.iter().enumerate() {
-                    let oam_i = 10 + i;
-                    if !f.active {
+                    let oam_i = 12 + i;
+                    if !f.active || (f.spawn_wait > 0 && (f.spawn_wait & 2) != 0) {
                         mmio_write16(OAM + oam_i * 8, 2 << 8);
                     } else if f.kind == 1 {
                         set_sprite(oam_i, (f.x >> 8) - 16, (f.y >> 8) - 16, 0, 2 << 14, 12, 1, 3);
