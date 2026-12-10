@@ -139,7 +139,7 @@ pub fn make_free_bios() -> Vec<u8> {
     put(0x184, 0xE1A0_0000); // NOP
     put(0x198, 0xE1A0_0000); // NOP
     put(0x1B8, 0xE013_0001); // ANDS R0, R3, R1
-    put(0x1C4, b_to(0x1C4, 0x194)); // BEQ 0x194
+    put(0x1C4, b_to(0x1C4, 0x194) & 0x0FFF_FFFF); // BEQ 0x194
 
     rom
 }

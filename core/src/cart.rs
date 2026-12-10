@@ -517,7 +517,7 @@ impl Cart {
                 1
             } else {
                 let bit_idx = 63 - (p - 4);
-                let byte_off = self.eeprom_read_addr * 8 + (7 - bit_idx / 8);
+                let byte_off = self.eeprom_read_addr * 8 + (bit_idx / 8);
                 let byte = self.save.get(byte_off).copied().unwrap_or(0xFF);
                 ((byte >> (bit_idx % 8)) & 1) as u16
             }
