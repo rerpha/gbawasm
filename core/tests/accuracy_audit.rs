@@ -107,6 +107,84 @@ fn sprites_8bpp_2d_mapping_renders_correctly() {
 }
 
 #[test]
+fn bios_arctan_affine_and_midikey2freq_match_real_hardware_bit_for_bit() {
+    let mut g = Gba::new();
+    // Write all 4 SWI instructions upfront before filling the 3-stage ARM pipeline!
+    g.bus.write32(0x0300_0000, 0xEF09_0000); // SWI 0x09 ArcTan
+    g.bus.write32(0x0300_0004, 0xEF0A_0000); // SWI 0x0A ArcTan2
+    g.bus.write32(0x0300_0008, 0xEF0E_0000); // SWI 0x0E BgAffineSet
+    g.bus.write32(0x0300_000C, 0xEF1F_0000); // SWI 0x1F MidiKey2Freq
+    g.cpu.branch_arm(0x0300_0000, &mut g.bus);
+
+    // ArcTan(0xFEDCBA98) == 0xFFFFE024; ArcTan2(0xFEDCBA98, 0x12345678) == 0x00003FFF
+    g.cpu.gpr[0] = 0xFEDC_BA98;
+    while g.cpu.next_exec_pc() != 0x0300_0004 {
+        g.step();
+    }
+    assert_eq!(g.cpu.gpr[0], 0xFFFF_E024);
+
+    g.cpu.gpr[0] = 0xFEDC_BA98;
+    g.cpu.gpr[1] = 0x1234_5678;
+    while g.cpu.next_exec_pc() != 0x0300_0008 {
+        g.step();
+    }
+    assert_eq!(g.cpu.gpr[0], 0x0000_3FFF);
+
+    // BgAffineSet ($0E): ox=0x20000, oy=0x20000, dx=0x78, dy=0x50, sx=0x100, sy=0x100, angle=0x1234
+    let src = 0x0200_0000u32;
+    let dst = 0x0200_0100u32;
+    g.bus.write32(src, 0x0002_0000);
+    g.bus.write32(src + 4, 0x0002_0000);
+    g.bus.write16(src + 8, 0x0078);
+    g.bus.write16(src + 10, 0x0050);
+    g.bus.write16(src + 12, 0x0100);
+    g.bus.write16(src + 14, 0x0100);
+    g.bus.write16(src + 16, 0x1234);
+    g.cpu.gpr[0] = src;
+    g.cpu.gpr[1] = dst;
+    g.cpu.gpr[2] = 1;
+    while g.cpu.next_exec_pc() != 0x0300_000C {
+        g.step();
+    }
+    assert_eq!(g.bus.read16(dst), 0x00E7);
+    assert_eq!(g.bus.read16(dst + 2), 0xFF93);
+    assert_eq!(g.bus.read16(dst + 4), 0x006D);
+    assert_eq!(g.bus.read16(dst + 6), 0x00E7);
+    assert_eq!(g.bus.read32(dst + 8), 0x0001_B5C8);
+    assert_eq!(g.bus.read32(dst + 12), 0x0001_84B8);
+
+    // MidiKey2Freq ($1F): wave=0x8000, mk=48, fp=0 -> 0x10
+    g.bus.write32(0x0200_0204, 0x0000_8000);
+    g.cpu.gpr[0] = 0x0200_0200;
+    g.cpu.gpr[1] = 48;
+    g.cpu.gpr[2] = 0;
+    while g.cpu.next_exec_pc() != 0x0300_0010 {
+        g.step();
+    }
+    assert_eq!(g.cpu.gpr[0], 0x0000_0010);
+}
+
+#[test]
+fn byte_writes_to_write_only_io_preserve_other_byte_and_dma_self_disable_stops() {
+    let mut g = Gba::new();
+    g.bus.open_bus = 0xDEAD_BEEF;
+    g.bus.write16(0x0400_0040, 0x10F0); // WIN0H: x1=0x10, x2=0xF0
+    g.bus.write8(0x0400_0041, 0x28);    // Update only x1 via STRB -> x2 must remain 0xF0!
+    assert_eq!(g.bus.ppu.winh[0], 0x28F0);
+
+    // DMA0 writing 0x0000 to its own DMA0CNT_H (0x040000BA) stops immediately without copying subsequent halfwords
+    g.bus.write16(0x0200_0000, 0x0000); // Will disable DMA0CNT_H
+    g.bus.write16(0x0200_0002, 0x9999); // Would overwrite 0x040000BC if DMA didn't stop!
+    g.bus.write32(0x0400_00BC, 0x0200_1234); // DMA1SAD sentinel
+    g.bus.write32(0x0400_00B0, 0x0200_0000); // DMA0SAD
+    g.bus.write32(0x0400_00B4, 0x0400_00BA); // DMA0DAD = DMA0CNT_H
+    g.bus.write16(0x0400_00B8, 2);           // 2 halfwords
+    g.bus.write16(0x0400_00BA, 0x8000);      // Enable DMA0 Immediate
+    g.bus.step_dma();
+    assert_eq!(g.bus.dma.ch[1].sad, 0x0200_1234, "DMA0 stopped immediately after disabling itself");
+}
+
+#[test]
 fn mutated_save_states_that_load_still_run_frames_without_panicking() {
     let mut g = Gba::new();
     g.bus.write32(0x0300_0000, 0xEAFF_FFFE);

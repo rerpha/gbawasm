@@ -171,21 +171,30 @@ impl Bus {
         }
     }
 
-    /// Run any pending DMA channels in priority order (0..4). Returns elapsed cycles.
+    /// Run any pending DMA channels in priority order (0..4), allowing higher-priority
+    /// preemption and mid-transfer self-disable. Returns elapsed cycles.
     pub fn step_dma(&mut self) -> u32 {
         if !self.dma.any_pending() {
             return 0;
         }
         let mut total_cycles = 0u32;
-        for i in 0..4 {
-            if !self.dma.ch[i].pending {
-                continue;
+        let mut safety = 0u32;
+
+        while let Some(i) = (0..4).find(|&c| self.dma.ch[c].pending) {
+            safety += 1;
+            if safety > 0x4_0000 {
+                for c in &mut self.dma.ch {
+                    c.pending = false;
+                }
+                break;
             }
-            self.dma.ch[i].pending = false;
+
             let timing = self.dma.ch[i].timing();
             let is_fifo = (i == 1 || i == 2) && timing == TIMING_SPECIAL;
             let is_32 = if is_fifo { true } else { self.dma.ch[i].is_32bit() };
-            let count = if is_fifo { 4 } else { self.dma.ch[i].cur_count };
+            if is_fifo && self.dma.ch[i].cur_count > 4 {
+                self.dma.ch[i].cur_count = 4;
+            }
             let step = if is_32 { 4i32 } else { 2i32 };
 
             let src_delta = match self.dma.ch[i].src_ctrl() {
@@ -207,9 +216,15 @@ impl Bus {
             let eeprom_write = i == 3 && !is_32 && self.cart.is_eeprom_addr(self.dma.ch[i].cur_dst);
             let eeprom_read = i == 3 && !is_32 && self.cart.is_eeprom_addr(self.dma.ch[i].cur_src);
 
-            for rem in (0..count).rev() {
+            let mut preempted = false;
+            while self.dma.ch[i].cur_count > 0 {
+                self.dma.ch[i].cur_count -= 1;
+                let rem = self.dma.ch[i].cur_count;
                 let saddr = self.dma.ch[i].cur_src;
                 let daddr = self.dma.ch[i].cur_dst;
+                // Advance pointers before the write so a mid-transfer self-re-enable sees its new state cleanly
+                self.dma.ch[i].cur_src = saddr.wrapping_add(src_delta as u32);
+                self.dma.ch[i].cur_dst = daddr.wrapping_add(dst_delta as u32);
 
                 if is_32 {
                     if saddr >= 0x0200_0000 {
@@ -236,24 +251,40 @@ impl Bus {
                     self.write16(daddr & !1, v);
                 }
 
-                self.dma.ch[i].cur_src = saddr.wrapping_add(src_delta as u32);
-                self.dma.ch[i].cur_dst = daddr.wrapping_add(dst_delta as u32);
+                total_cycles = total_cycles.saturating_add(if is_32 { 2 } else { 1 });
+
+                // Self-disable mid-transfer stops immediately without completion IRQ
+                if !self.dma.ch[i].enabled() {
+                    self.dma.ch[i].pending = false;
+                    preempted = true;
+                    break;
+                }
+                // Preempt if a higher-priority DMA channel just became pending
+                if (0..i).any(|hi| self.dma.ch[hi].pending) {
+                    preempted = true;
+                    break;
+                }
             }
 
+            if preempted {
+                total_cycles = total_cycles.saturating_add(2);
+                continue;
+            }
+
+            self.dma.ch[i].pending = false;
             if self.dma.ch[i].irq_enabled() {
                 self.irq.raise(IRQ_DMA0 << i);
             }
 
             if self.dma.ch[i].repeat() && timing != TIMING_IMMEDIATE {
-                self.dma.ch[i].cur_count = Dma::reload_count(i, self.dma.ch[i].cnt_l);
+                self.dma.ch[i].cur_count = if is_fifo { 4 } else { Dma::reload_count(i, self.dma.ch[i].cnt_l) };
                 if !is_fifo && self.dma.ch[i].dst_ctrl() == 3 {
                     self.dma.ch[i].cur_dst = self.dma.ch[i].dad;
                 }
             } else {
                 self.dma.ch[i].cnt_h &= !(1 << 15);
             }
-
-            total_cycles = total_cycles.saturating_add(2 + count * (if is_32 { 2 } else { 1 }));
+            total_cycles = total_cycles.saturating_add(2);
         }
         total_cycles
     }
@@ -549,11 +580,7 @@ impl Bus {
             }
             _ => {
                 let base = addr & !1;
-                let cur = match off & !1 {
-                    // Write-only / write-1-to-clear registers must not read-modify-write
-                    0x202 => 0,
-                    _ => self.read_io16(base),
-                };
+                let cur = self.latch_io16_for_byte_write(off & !1, base);
                 let next = if (addr & 1) == 0 {
                     (cur & 0xFF00) | val as u16
                 } else {
@@ -561,6 +588,46 @@ impl Bus {
                 };
                 self.write_io16(base, next);
             }
+        }
+    }
+
+    /// Return the current internal 16-bit register value when updating a single
+    /// byte via `STRB` (including write-only PPU/DMA/Timer registers, so the
+    /// sibling byte is preserved instead of overwritten with open bus).
+    fn latch_io16_for_byte_write(&mut self, aligned_off: u32, base: u32) -> u16 {
+        match aligned_off {
+            0x202 => 0, // IF is write-1-to-clear
+            0x010 | 0x014 | 0x018 | 0x01C => self.ppu.bghofs[((aligned_off - 0x010) / 4) as usize],
+            0x012 | 0x016 | 0x01A | 0x01E => self.ppu.bgvofs[((aligned_off - 0x012) / 4) as usize],
+            0x020 => self.ppu.bgpa[0] as u16,
+            0x022 => self.ppu.bgpb[0] as u16,
+            0x024 => self.ppu.bgpc[0] as u16,
+            0x026 => self.ppu.bgpd[0] as u16,
+            0x028 => self.ppu.bgx[0] as u16,
+            0x02A => (self.ppu.bgx[0] >> 16) as u16,
+            0x02C => self.ppu.bgy[0] as u16,
+            0x02E => (self.ppu.bgy[0] >> 16) as u16,
+            0x030 => self.ppu.bgpa[1] as u16,
+            0x032 => self.ppu.bgpb[1] as u16,
+            0x034 => self.ppu.bgpc[1] as u16,
+            0x036 => self.ppu.bgpd[1] as u16,
+            0x038 => self.ppu.bgx[1] as u16,
+            0x03A => (self.ppu.bgx[1] >> 16) as u16,
+            0x03C => self.ppu.bgy[1] as u16,
+            0x03E => (self.ppu.bgy[1] >> 16) as u16,
+            0x040 => self.ppu.winh[0],
+            0x042 => self.ppu.winh[1],
+            0x044 => self.ppu.winv[0],
+            0x046 => self.ppu.winv[1],
+            0x04C => self.ppu.mosaic,
+            0x054 => self.ppu.bldy,
+            0x0B0 | 0x0BC | 0x0C8 | 0x0D4 => self.dma.ch[((aligned_off - 0x0B0) / 12) as usize].sad as u16,
+            0x0B2 | 0x0BE | 0x0CA | 0x0D6 => (self.dma.ch[((aligned_off - 0x0B2) / 12) as usize].sad >> 16) as u16,
+            0x0B4 | 0x0C0 | 0x0CC | 0x0D8 => self.dma.ch[((aligned_off - 0x0B4) / 12) as usize].dad as u16,
+            0x0B6 | 0x0C2 | 0x0CE | 0x0DA => (self.dma.ch[((aligned_off - 0x0B6) / 12) as usize].dad >> 16) as u16,
+            0x0B8 | 0x0C4 | 0x0D0 | 0x0DC => self.dma.ch[((aligned_off - 0x0B8) / 12) as usize].cnt_l,
+            0x100 | 0x104 | 0x108 | 0x10C => self.timers.ch[((aligned_off - 0x100) / 4) as usize].reload,
+            _ => self.read_io16(base),
         }
     }
 

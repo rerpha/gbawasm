@@ -9,9 +9,11 @@ use crate::cpu::Cpu;
 pub const BIOS_SIZE: usize = 16 * 1024;
 /// Address inside our free BIOS where `Cpu` dispatches non-blocking HLE SWIs.
 pub const HLE_TRAP_ADDR: u32 = 0x0000_0114;
-/// Address fetched right after the BIOS IRQ wrapper finishes (`SUBS PC, LR, #4`).
-pub const BIOS_IRQ_LATCH: u32 = 0xE25E_F004;
-/// Address fetched right after a BIOS SWI finishes (`MOVS PC, LR`).
+/// BIOS open-bus latch while inside a user IRQ handler (`SUBS PC, LR, #4` prefetched).
+pub const BIOS_IRQ_DURING_LATCH: u32 = 0xE25E_F004;
+/// BIOS open-bus latch after returning from the BIOS IRQ wrapper (`LDRB R12, [LR, #-2]`).
+pub const BIOS_IRQ_AFTER_LATCH: u32 = 0xE55E_C002;
+/// Address fetched right after a BIOS SWI finishes (`MOV R2, #4`).
 pub const BIOS_SWI_LATCH: u32 = 0xE3A0_2004;
 
 /// Assemble a clean, copyright-free 16 KiB ARM7 BIOS ROM.
@@ -93,7 +95,7 @@ pub fn make_free_bios() -> Vec<u8> {
     put(0x13C, 0xE28F_E000);
     put(0x140, 0xE12F_FF11); // BX R1
     put(0x144, 0xE8BD_500F);
-    put(0x148, BIOS_IRQ_LATCH); // SUBS PC, LR, #4
+    put(0x148, BIOS_IRQ_DURING_LATCH); // SUBS PC, LR, #4
 
     // 0x014C: default_isr: R1 = [0x04000202] (IF), [0x04000202] = R1, [0x03FFFFF8] |= R1, B 0x0144
     put(0x14C, 0xE280_2C02); // ADD R2, R0, #0x200
@@ -180,10 +182,10 @@ pub fn dispatch_swi(num: u8, cpu: &mut Cpu, bus: &mut Bus) {
             cpu.gpr[0] = cpu.gpr[0].isqrt();
         }
         0x09 => {
-            cpu.gpr[0] = bios_atan(cpu.gpr[0] as i16) as u16 as u32;
+            cpu.gpr[0] = bios_atan(cpu.gpr[0] as i32) as u32;
         }
         0x0A => {
-            cpu.gpr[0] = bios_atan2(cpu.gpr[0] as i16, cpu.gpr[1] as i16) as u32;
+            cpu.gpr[0] = bios_atan2(cpu.gpr[0] as i32, cpu.gpr[1] as i32) as u32;
         }
         0x0B => swi_cpu_set(cpu.gpr[0], cpu.gpr[1], cpu.gpr[2], bus),
         0x0C => swi_cpu_fast_set(cpu.gpr[0], cpu.gpr[1], cpu.gpr[2], bus),
@@ -206,7 +208,7 @@ pub fn dispatch_swi(num: u8, cpu: &mut Cpu, bus: &mut Bus) {
             let wave = bus.read32(cpu.gpr[0].wrapping_add(4));
             let mk = (cpu.gpr[1] & 0xFF) as f64;
             let fp = (cpu.gpr[2] & 0xFF) as f64;
-            let freq = (wave as f64) * 2.0f64.powf((180.0 - mk - fp / 256.0) / 12.0);
+            let freq = (wave as f64) * 2.0f64.powf((mk + fp / 256.0 - 180.0) / 12.0);
             cpu.gpr[0] = freq.round().clamp(0.0, u32::MAX as f64) as u32;
         }
         _ => {}
@@ -226,28 +228,48 @@ fn bios_div(num: i32, den: i32) -> (i32, i32, u32) {
     }
 }
 
-fn bios_atan(t: i16) -> i16 {
-    let a = -((t as i32 * t as i32) >> 14);
-    let mut r = ((0xA9 * a) >> 14) + 0x390;
-    r = ((r * a) >> 14) + 0x91C;
-    r = ((r * a) >> 14) + 0xFB6;
-    r = ((r * a) >> 14) + 0x16AA;
-    r = ((r * a) >> 14) + 0x2081;
-    r = ((r * a) >> 14) + 0x3651;
-    r = ((r * a) >> 14) + 0xA2F9;
-    ((t as i32 * r) >> 16) as i16
+fn bios_atan(t: i32) -> i32 {
+    let a = -(t.wrapping_mul(t) >> 14);
+    let mut r = (0xA9i32.wrapping_mul(a) >> 14).wrapping_add(0x390);
+    r = (r.wrapping_mul(a) >> 14).wrapping_add(0x91C);
+    r = (r.wrapping_mul(a) >> 14).wrapping_add(0xFB6);
+    r = (r.wrapping_mul(a) >> 14).wrapping_add(0x16AA);
+    r = (r.wrapping_mul(a) >> 14).wrapping_add(0x2081);
+    r = (r.wrapping_mul(a) >> 14).wrapping_add(0x3651);
+    r = (r.wrapping_mul(a) >> 14).wrapping_add(0xA2F9);
+    t.wrapping_mul(r) >> 16
 }
 
-fn bios_atan2(x: i16, y: i16) -> u16 {
+fn bios_atan2(x: i32, y: i32) -> u16 {
     if y == 0 {
         return if x >= 0 { 0 } else { 0x8000 };
     }
     if x == 0 {
         return if y >= 0 { 0x4000 } else { 0xC000 };
     }
-    let rad = (y as f64).atan2(x as f64);
-    let turns = if rad < 0.0 { rad + std::f64::consts::TAU } else { rad } / std::f64::consts::TAU;
-    ((turns * 65536.0).round() as u32 & 0xFFFF) as u16
+    if y >= 0 {
+        if x >= 0 {
+            if x >= y {
+                bios_atan(y.wrapping_shl(14).wrapping_div(x)) as u16
+            } else {
+                0x4000u16.wrapping_sub(bios_atan(x.wrapping_shl(14).wrapping_div(y)) as u16)
+            }
+        } else if (-x) >= y {
+            0x8000u16.wrapping_add(bios_atan(y.wrapping_shl(14).wrapping_div(x)) as u16)
+        } else {
+            0x4000u16.wrapping_sub(bios_atan(x.wrapping_shl(14).wrapping_div(y)) as u16)
+        }
+    } else if x <= 0 {
+        if (-x) > (-y) {
+            0x8000u16.wrapping_add(bios_atan(y.wrapping_shl(14).wrapping_div(x)) as u16)
+        } else {
+            0xC000u16.wrapping_sub(bios_atan(x.wrapping_shl(14).wrapping_div(y)) as u16)
+        }
+    } else if x >= (-y) {
+        (0x10000i32 + bios_atan(y.wrapping_shl(14).wrapping_div(x))) as u16
+    } else {
+        0xC000u16.wrapping_sub(bios_atan(x.wrapping_shl(14).wrapping_div(y)) as u16)
+    }
 }
 
 fn swi_soft_reset(cpu: &mut Cpu, bus: &mut Bus) {
@@ -351,23 +373,30 @@ fn swi_cpu_fast_set(mut src: u32, mut dst: u32, cnt: u32, bus: &mut Bus) {
     }
 }
 
+#[inline]
+fn bios_sin_14(idx: u8) -> i32 {
+    let rad = (idx as f64) * std::f64::consts::TAU / 256.0;
+    (rad.sin() * 16384.0).round() as i32
+}
+
 fn swi_bg_affine_set(mut src: u32, mut dst: u32, count: u32, bus: &mut Bus) {
     for _ in 0..count.min(0x10000) {
-        let ox = bus.read32(src) as i32 as f64 / 256.0;
-        let oy = bus.read32(src.wrapping_add(4)) as i32 as f64 / 256.0;
-        let dx = bus.read16(src.wrapping_add(8)) as i16 as f64;
-        let dy = bus.read16(src.wrapping_add(10)) as i16 as f64;
-        let sx = bus.read16(src.wrapping_add(12)) as i16 as f64 / 256.0;
-        let sy = bus.read16(src.wrapping_add(14)) as i16 as f64 / 256.0;
-        let angle = (bus.read16(src.wrapping_add(16)) as f64 / 65536.0) * std::f64::consts::TAU;
-        let (sin, cos) = angle.sin_cos();
+        let ox = bus.read32(src) as i32;
+        let oy = bus.read32(src.wrapping_add(4)) as i32;
+        let dx = bus.read16(src.wrapping_add(8)) as i16 as i32;
+        let dy = bus.read16(src.wrapping_add(10)) as i16 as i32;
+        let sx = bus.read16(src.wrapping_add(12)) as i16 as i32;
+        let sy = bus.read16(src.wrapping_add(14)) as i16 as i32;
+        let idx = (bus.read16(src.wrapping_add(16)) >> 8) as u8;
+        let sin = bios_sin_14(idx);
+        let cos = bios_sin_14(idx.wrapping_add(64));
 
-        let pa = (cos * sx * 256.0).round() as i32 as i16;
-        let pb = (-sin * sx * 256.0).round() as i32 as i16;
-        let pc = (sin * sy * 256.0).round() as i32 as i16;
-        let pd = (cos * sy * 256.0).round() as i32 as i16;
-        let rx = ((ox - (pa as f64 * dx + pb as f64 * dy) / 256.0) * 256.0).round() as i32;
-        let ry = ((oy - (pc as f64 * dx + pd as f64 * dy) / 256.0) * 256.0).round() as i32;
+        let pa = ((sx * cos) >> 14) as i16;
+        let pb = (-((sx * sin) >> 14)) as i16;
+        let pc = ((sy * sin) >> 14) as i16;
+        let pd = ((sy * cos) >> 14) as i16;
+        let rx = ox.wrapping_sub((pa as i32) * dx + (pb as i32) * dy);
+        let ry = oy.wrapping_sub((pc as i32) * dx + (pd as i32) * dy);
 
         bus.write16(dst, pa as u16);
         bus.write16(dst.wrapping_add(2), pb as u16);
@@ -383,15 +412,16 @@ fn swi_bg_affine_set(mut src: u32, mut dst: u32, count: u32, bus: &mut Bus) {
 
 fn swi_obj_affine_set(mut src: u32, mut dst: u32, count: u32, stride: u32, bus: &mut Bus) {
     for _ in 0..count.min(0x10000) {
-        let sx = bus.read16(src) as i16 as f64 / 256.0;
-        let sy = bus.read16(src.wrapping_add(2)) as i16 as f64 / 256.0;
-        let angle = (bus.read16(src.wrapping_add(4)) as f64 / 65536.0) * std::f64::consts::TAU;
-        let (sin, cos) = angle.sin_cos();
+        let sx = bus.read16(src) as i16 as i32;
+        let sy = bus.read16(src.wrapping_add(2)) as i16 as i32;
+        let idx = (bus.read16(src.wrapping_add(4)) >> 8) as u8;
+        let sin = bios_sin_14(idx);
+        let cos = bios_sin_14(idx.wrapping_add(64));
 
-        let pa = (cos * sx * 256.0).round() as i32 as i16;
-        let pb = (-sin * sx * 256.0).round() as i32 as i16;
-        let pc = (sin * sy * 256.0).round() as i32 as i16;
-        let pd = (cos * sy * 256.0).round() as i32 as i16;
+        let pa = ((sx * cos) >> 14) as i16;
+        let pb = (-((sx * sin) >> 14)) as i16;
+        let pc = ((sy * sin) >> 14) as i16;
+        let pd = ((sy * cos) >> 14) as i16;
 
         bus.write16(dst, pa as u16);
         bus.write16(dst.wrapping_add(stride), pb as u16);

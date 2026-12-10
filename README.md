@@ -36,6 +36,8 @@ with Rust nightly).
 
 `npm test` runs the Rust unit, hardware and fuzz tests; `npm run test:e2e`
 runs the Chromium browser tests (after `npm run build`).
+`tools/fetch-test-assets.sh` downloads the optional real-hardware reference
+suites (`jsmolka/gba-tests` and `PeterLemon/GBA`).
 
 ## Features
 

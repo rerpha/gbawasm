@@ -1,7 +1,7 @@
 //! ARM7TDMI CPU: full 32-bit ARM and 16-bit Thumb instruction sets, 7 processor
 //! modes, banked registers, 3-stage fetch pipeline, and exception handling.
 
-use crate::bios::{dispatch_swi, BIOS_IRQ_LATCH, BIOS_SWI_LATCH, HLE_TRAP_ADDR};
+use crate::bios::{dispatch_swi, BIOS_IRQ_AFTER_LATCH, BIOS_IRQ_DURING_LATCH, BIOS_SWI_LATCH, HLE_TRAP_ADDR};
 use crate::bus::Bus;
 use crate::state::Snap;
 
@@ -327,12 +327,17 @@ impl Cpu {
             c
         } else {
             let op = self.pipeline[0];
-            if exec_pc == 0x0000_0148 && !bus.custom_bios {
-                bus.bios_latch = BIOS_IRQ_LATCH;
-            }
             let c = if self.cond_ok(op >> 28) { self.exec_arm(op, bus) } else { 1 };
             if !self.branched {
                 self.advance_arm_pipeline(bus);
+            }
+            if !bus.custom_bios {
+                match exec_pc {
+                    0x0000_0140 => bus.bios_latch = BIOS_IRQ_DURING_LATCH,
+                    0x0000_0148 => bus.bios_latch = BIOS_IRQ_AFTER_LATCH,
+                    0x0000_011C | 0x0000_01CC => bus.bios_latch = BIOS_SWI_LATCH,
+                    _ => {}
+                }
             }
             c
         };
