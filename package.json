@@ -11,7 +11,7 @@
   },
   "scripts": {
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
-    "build": "npm run clean && wasm-pack build web --release --target web --no-typescript --no-pack --out-dir ../dist/pkg && node tools/copy-static.mjs",
+    "build": "npm run clean && wasm-pack build web --release --target web --no-typescript --no-pack --out-dir ../dist/pkg && node tools/copy-static.mjs && npm run build:demo",
     "build:demo": "cargo run --release -q -p gbawasm-cli --bin gbawasm-mktest -- dist/test-files",
     "serve": "node tools/serve.mjs dist 8080",
     "test": "cargo test --workspace --release",

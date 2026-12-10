@@ -1,0 +1,175 @@
+// End-to-end browser UI tests driven with Playwright + Chromium.
+// Usage: npm run build && npm run test:e2e
+import fs from 'node:fs';
+import path from 'node:path';
+import { start, testFile } from './harness.mjs';
+
+const { url, browser, close } = await start(['--autoplay-policy=no-user-gesture-required']);
+const context = await browser.newContext({ acceptDownloads: true });
+const page = await context.newPage();
+const errors = [];
+page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+page.on('pageerror', (e) => errors.push(String(e)));
+page.on('dialog', (d) => d.accept());
+
+let failed = 0;
+const check = (cond, msg) => { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) failed++; };
+const visible = (sel) => page.evaluate((s) => !document.querySelector(s).classList.contains('hidden'), sel);
+const text = (sel) => page.textContent(sel);
+async function waitFor(fn, ms = 6000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await fn()) return true;
+    await page.waitForTimeout(100);
+  }
+  return false;
+}
+
+// Same expectations as gbawasm_cli::testkit::DEMO_PIXELS
+const EXPECT = [
+  [20, 20, 0xFF2121],
+  [200, 20, 0x21FF21],
+  [20, 130, 0x2121FF],
+  [200, 130, 0xFFFF21],
+  [120, 80, 0xFFFFFF],
+];
+const demoOnScreen = () => page.evaluate((expect) => {
+  const c = document.querySelector('#screen');
+  if (c.width !== 240 || c.height !== 160) return false;
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  return expect.every(([x, y, rgb]) => {
+    const i = (y * c.width + x) * 4;
+    return ((d[i] << 16) | (d[i + 1] << 8) | d[i + 2]) === rgb;
+  });
+}, EXPECT);
+
+const canvasPx = (x, y) => page.evaluate(([x, y]) => {
+  const c = document.querySelector('#screen');
+  return Array.from(c.getContext('2d').getImageData(x, y, 1, 1).data.slice(0, 3));
+}, [x, y]);
+
+const colours = () => page.evaluate(() => {
+  const c = document.querySelector('#screen');
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  const s = new Set();
+  for (let i = 0; i < d.length; i += 16) s.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2]);
+  return s.size;
+});
+
+async function dropFiles(paths) {
+  const files = paths.map((p) => ({ name: path.basename(p), b64: fs.readFileSync(p).toString('base64') }));
+  await page.evaluate((files) => {
+    const dt = new DataTransfer();
+    for (const f of files) {
+      const bin = Uint8Array.from(atob(f.b64), (c) => c.charCodeAt(0));
+      dt.items.add(new File([bin], f.name));
+    }
+    window.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  }, files);
+}
+
+// 1. Initial start screen
+await page.goto(url);
+await page.waitForSelector('#start');
+check(await visible('#start'), 'start card shown on first visit');
+check(!(await visible('#toolbar')), 'toolbar hidden before a game runs');
+check(await page.$eval('#start-btn', (b) => b.disabled), 'Start button disabled without a ROM');
+
+// 2. Built-in Controller demo + live keyboard input
+// BGR555 expand: ON = (31, 26, 6) -> [255, 214, 49], OFF = (5, 6, 9) -> [41, 49, 74]
+const BTN_A = { x: 206, y: 76, on: [255, 214, 49], off: [41, 49, 74] };
+const BTN_START = { x: 132, y: 132, on: [255, 214, 49], off: [41, 49, 74] };
+const isPx = async (b, which) => JSON.stringify(await canvasPx(b.x, b.y)) === JSON.stringify(b[which]);
+
+await page.click('#demo-btn');
+check(await waitFor(() => isPx(BTN_A, 'off')), '"Controller" demo boots and renders handheld');
+await page.keyboard.down('KeyX');
+check(await waitFor(() => isPx(BTN_A, 'on'), 3000), 'KeyX lights button A on the GBA canvas');
+await page.keyboard.up('KeyX');
+check(await waitFor(() => isPx(BTN_A, 'off'), 3000), 'releasing KeyX dims button A');
+
+// Save state (F5) while Start is held, release Start, Load state (F9)
+await page.keyboard.down('Enter');
+check(await waitFor(() => isPx(BTN_START, 'on'), 3000), 'Enter lights Start');
+await page.keyboard.press('F5');
+await page.waitForTimeout(250);
+await page.keyboard.up('Enter');
+check(await waitFor(() => isPx(BTN_START, 'off'), 3000), 'Start dims after release');
+
+// Export state download check via Settings
+await page.click('#btn-settings');
+const [stateDl] = await Promise.all([
+  page.waitForEvent('download'),
+  page.click('#state-export'),
+]);
+check(stateDl.suggestedFilename().endsWith('.gbastate'), `exported state file: ${stateDl.suggestedFilename()}`);
+await page.click('#settings-close');
+
+await page.click('#btn-eject');
+check(await visible('#start'), 'Close returns to the start card');
+
+// 3. Skyward Drift (Mode 7) demo + right-click / selection lock
+const menuAllowed = () => page.evaluate(() => document.body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+check(await menuAllowed(), 'right-click menu allowed before playing');
+await page.click('#drift-btn');
+check(await waitFor(async () => (await colours()) >= 18, 8000), '"Skyward Drift (Mode 7)" renders rich Mode-7 3D island');
+check(!(await menuAllowed()), 'right-click menu suppressed while playing');
+
+// Export .sav from Skyward Drift (has 32 KB SRAM)
+await page.click('#btn-settings');
+const [savDl] = await Promise.all([
+  page.waitForEvent('download'),
+  page.click('#sav-export'),
+]);
+check(savDl.suggestedFilename().endsWith('.sav'), `exported cartridge .sav: ${savDl.suggestedFilename()}`);
+await page.click('#settings-close');
+await page.click('#btn-eject');
+
+// 4. Star Warden demo
+await page.click('#warden-btn');
+check(await waitFor(async () => (await colours()) >= 10, 8000), '"Star Warden" boots and renders');
+await page.click('#btn-eject');
+
+// 5. Load user .gba ROM via file picker + Pause/Resume + LCD colour toggle + Continue across reload
+await page.setInputFiles('#game-input', testFile('demo.gba'));
+check(await waitFor(demoOnScreen, 8000), 'demo.gba auto-starts and renders exact test-card pixels');
+await page.waitForTimeout(1100);
+check(/\d+ fps/.test(await text('#fps')), `fps counter active: ${await text('#fps')}`);
+
+await page.keyboard.press('Escape');
+check(await visible('#paused'), 'Escape pauses emulation');
+await page.keyboard.press('Escape');
+check(!(await visible('#paused')), 'Escape resumes emulation');
+
+// Toggle LCD colour warmth in Settings -> changes pixel RGB away from raw [255,33,33]
+await page.click('#btn-settings');
+await page.click('#opt-lcd');
+await page.click('#settings-close');
+check(!(await demoOnScreen()), 'LCD colour warmth adjusts output gamut');
+await page.click('#btn-settings');
+await page.click('#opt-lcd');
+await page.click('#settings-close');
+check(await waitFor(demoOnScreen, 3000), 'disabling LCD colour warmth restores raw RGB');
+
+// Reload page -> "Continue" banner remembers demo.gba in IndexedDB!
+await page.reload();
+check(await waitFor(() => visible('#continue'), 5000), '"Continue" banner shown after reload');
+check((await text('#continue-name')) === 'demo.gba', '"Continue" shows remembered ROM name');
+await page.click('#continue-btn');
+check(await waitFor(demoOnScreen, 8000), '"Continue" boots remembered ROM from IndexedDB');
+await page.click('#btn-eject');
+
+// Drop a ROM via DragEvent
+await dropFiles([testFile('demo.gba')]);
+check(await waitFor(demoOnScreen, 8000), 'drag-and-drop boots .gba ROM');
+
+check(errors.length === 0, `zero browser console/page errors (${errors.length})`);
+if (errors.length) console.error(errors);
+
+await close();
+if (failed > 0) {
+  console.error(`${failed} e2e check(s) failed`);
+  process.exit(1);
+}
+console.log('All browser e2e checks passed!');
