@@ -71,7 +71,7 @@ impl Ppu {
         Ppu {
             dispcnt: 0x0080,
             greenswap: 0,
-            dispstat: 0,
+            dispstat: 1 << 2, // VCount==0 matches LYC==0 at power-on
             vcount: 0,
             bgcnt: [0; 4],
             bghofs: [0; 4],
@@ -108,6 +108,19 @@ impl Ppu {
         if off >= 0x18000 { off - 0x8000 } else { off }
     }
 
+    pub fn write_dispstat(&mut self, val: u16, irq: &mut Irq) {
+        let was_match = (self.dispstat & (1 << 2)) != 0;
+        self.dispstat = (self.dispstat & 0x0007) | (val & 0xFFF8);
+        let lyc = (self.dispstat >> 8) & 0xFF;
+        if self.vcount == lyc {
+            self.dispstat |= 1 << 2;
+            if !was_match && (self.dispstat & (1 << 5)) != 0 {
+                irq.raise(IRQ_VCOUNT);
+            }
+        } else {
+            self.dispstat &= !(1 << 2);
+        }
+    }
     #[inline]
     pub fn is_bitmap_mode(&self) -> bool {
         (self.dispcnt & 7) >= 3
@@ -321,12 +334,13 @@ impl Ppu {
             let t1_mask = (self.bldcnt & 0x3F) as u8;
             let t2_mask = ((self.bldcnt >> 8) & 0x3F) as u8;
             let sfx_ok = (wmask & 0x20) != 0;
+            let has_bot = top.1 != LAYER_BD;
 
-            let out = if top.2 && (t2_mask & (1 << bot.1)) != 0 {
+            let out = if sfx_ok && top.2 && has_bot && (t2_mask & (1 << bot.1)) != 0 {
                 blend_alpha(top.0, bot.0, eva, evb)
             } else if sfx_ok && (t1_mask & (1 << top.1)) != 0 {
                 match bld_mode {
-                    1 if (t2_mask & (1 << bot.1)) != 0 => blend_alpha(top.0, bot.0, eva, evb),
+                    1 if has_bot && (t2_mask & (1 << bot.1)) != 0 => blend_alpha(top.0, bot.0, eva, evb),
                     2 => blend_white(top.0, evy),
                     3 => blend_black(top.0, evy),
                     _ => top.0,
@@ -375,7 +389,7 @@ impl Ppu {
             }
             let tx = (sx & 255) / 8;
             let ty = (sy & 255) / 8;
-            let entry = self.vram16(sb + (ty * 32 + tx) * 2);
+            let entry = self.vram16((sb + (ty * 32 + tx) * 2) & 0xFFFF);
             let tile_id = (entry & 0x3FF) as usize;
             let px = if (entry & (1 << 10)) != 0 { 7 - (sx & 7) } else { sx & 7 };
             let py = if (entry & (1 << 11)) != 0 { 7 - (sy & 7) } else { sy & 7 };
@@ -706,6 +720,10 @@ impl Ppu {
         s.fixed_u8(&mut self.vram);
         s.fixed_u8(&mut self.oam);
         s.fixed_u16(&mut self.fb);
+        if s.is_loading() {
+            self.vcount %= LINES_PER_FRAME;
+            self.line_cycles = self.line_cycles.min(CYCLES_PER_LINE);
+        }
     }
 }
 

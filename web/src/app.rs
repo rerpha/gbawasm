@@ -323,7 +323,7 @@ impl App {
     }
 
     // ---------------------------------------------------------- lifecycle
-    pub(crate) fn boot(app: &Shared) {
+    pub(crate) async fn boot(app: Shared, override_sav: Option<Vec<u8>>) {
         let (rom_pair, bios_pair, boot_bios, lcd, solar, db) = {
             let a = app.borrow();
             let Some(r) = a.rom.clone() else { return };
@@ -333,50 +333,50 @@ impl App {
         let save_key = logic::save_key_for_rom(&rom_bytes);
         let is_mb = logic::ext(&name) == "mb";
 
-        {
-            let mut a = app.borrow_mut();
-            a.gba = Gba::new();
-            a.gba.lcd_color = lcd;
-            if let Some((_, b)) = &bios_pair {
-                let _ = a.gba.load_bios(b);
-            }
-            if let Err(e) = a.gba.load_rom(&rom_bytes, is_mb, boot_bios) {
-                toast(&format!("Cannot load ROM: {}", e), "bad");
-                return;
-            }
-            a.gba.bus.cart.rtc = rtc_now();
-            if a.gba.bus.cart.header.game_code[..3] == *b"U3I" {
-                a.gba.bus.cart.set_solar_lux(solar);
-            }
-            a.save_key = Some(save_key.clone());
-            a.title = Some(name.clone());
-            a.running = true;
-            a.paused = false;
-            a.keys = 0;
-            a.touch = 0;
-            a.fast_key = false;
-            a.ensure_audio();
-            show("start", false);
-            show("toolbar", true);
-            let _ = document().body().unwrap().class_list().add_1("playing");
-            show("paused", false);
-            set_text("btn-pause", "⏸ Pause");
-            document().set_title(&format!("{} — gbawasm", name));
-            toast(&format!("Starting {}", name), "ok");
-        }
+        // Load stored .sav from IndexedDB BEFORE Frame 1 executes so boot-time save checks see it!
+        let initial_sav = match override_sav {
+            Some(s) => Some((s, true)),
+            None => match &db {
+                Some(db) => idb::get_bytes(db, &save_key).await.map(|s| (s, false)),
+                None => None,
+            },
+        };
 
-        // Asynchronously attach any previously saved .sav from IndexedDB
-        if let Some(db) = db {
-            let app2 = app.clone();
-            spawn_local(async move {
-                if let Some(sav) = idb::get_bytes(&db, &save_key).await {
-                    let mut a = app2.borrow_mut();
-                    if a.save_key.as_deref() == Some(save_key.as_str()) {
-                        let _ = a.gba.load_save_data(&sav);
-                    }
-                }
-            });
+        let mut a = app.borrow_mut();
+        a.gba = Gba::new();
+        a.gba.lcd_color = lcd;
+        if let Some((_, b)) = &bios_pair {
+            let _ = a.gba.load_bios(b);
         }
+        if let Err(e) = a.gba.load_rom(&rom_bytes, is_mb, boot_bios) {
+            toast(&format!("Cannot load ROM: {}", e), "bad");
+            return;
+        }
+        a.save_key = Some(save_key);
+        if let Some((sav, persist_now)) = initial_sav {
+            let _ = a.gba.load_save_data(&sav);
+            if persist_now {
+                a.flush_cart_save(true);
+            }
+        }
+        a.gba.bus.cart.rtc = rtc_now();
+        if a.gba.bus.cart.header.game_code[..3] == *b"U3I" {
+            a.gba.bus.cart.set_solar_lux(solar);
+        }
+        a.title = Some(name.clone());
+        a.running = true;
+        a.paused = false;
+        a.keys = 0;
+        a.touch = 0;
+        a.fast_key = false;
+        a.ensure_audio();
+        show("start", false);
+        show("toolbar", true);
+        let _ = document().body().unwrap().class_list().add_1("playing");
+        show("paused", false);
+        set_text("btn-pause", "⏸ Pause");
+        document().set_title(&format!("{} — gbawasm", name));
+        toast(&format!("Starting {}", name), "ok");
     }
 
     pub(crate) fn eject(&mut self) {
@@ -571,6 +571,17 @@ pub(crate) fn handle_files(app: &Shared, files: Vec<(String, Vec<u8>)>, force_bi
         }
     }
 
+    let parsed_sav = match pending_sav {
+        Some((sav_name, sav_bytes)) => match logic::import_save(&sav_bytes) {
+            Ok(raw) => Some((sav_name, raw)),
+            Err(e) => {
+                toast(&format!("{}: {}", sav_name, e), "bad");
+                None
+            }
+        },
+        None => None,
+    };
+
     if let Some((name, rom_bytes)) = picked_rom {
         if rom_bytes.len() < 4 {
             toast(&format!("{}: file is too small to be a GBA ROM", name), "bad");
@@ -583,25 +594,22 @@ pub(crate) fn handle_files(app: &Shared, files: Vec<(String, Vec<u8>)>, force_bi
         set_class("step-game", "done", true);
         set_disabled("start-btn", false);
         app.borrow_mut().rom = Some((name, rom_bytes));
-        App::boot(app);
+        let override_sav = parsed_sav.map(|(_, raw)| raw);
+        spawn_local(App::boot(app.clone(), override_sav));
+        return;
     }
 
-    if let Some((sav_name, sav_bytes)) = pending_sav {
-        match logic::import_save(&sav_bytes) {
-            Ok(raw) => {
-                let mut a = app.borrow_mut();
-                if !a.running {
-                    toast("Load the ROM first (or drop ROM + .sav together)", "bad");
-                } else if let Err(e) = a.gba.load_save_data(&raw) {
-                    toast(&format!("{}: {}", sav_name, e), "bad");
-                } else {
-                    a.flush_cart_save(true);
-                    toast(&format!("Save {} imported — resetting game", sav_name), "ok");
-                    let boot_bios = a.settings.boot_bios;
-                    a.gba.reset(boot_bios);
-                }
-            }
-            Err(e) => toast(&format!("{}: {}", sav_name, e), "bad"),
+    if let Some((sav_name, raw)) = parsed_sav {
+        let mut a = app.borrow_mut();
+        if !a.running {
+            toast("Load the ROM first (or drop ROM + .sav together)", "bad");
+        } else if let Err(e) = a.gba.load_save_data(&raw) {
+            toast(&format!("{}: {}", sav_name, e), "bad");
+        } else {
+            a.flush_cart_save(true);
+            toast(&format!("Save {} imported — resetting game", sav_name), "ok");
+            let boot_bios = a.settings.boot_bios;
+            a.gba.reset(boot_bios);
         }
     }
 }

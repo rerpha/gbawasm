@@ -150,10 +150,7 @@ async fn run_demo(app: Shared, title: &'static str, url: &'static str, how: &'st
 fn start_card(app: &Shared) {
     on_id("game-input", "change", |_| set_text("game-status", "Reading file…"));
     on_files(app, "game-input", |app, files| handle_files(app, files, false, true));
-    {
-        let app = app.clone();
-        on_id("start-btn", "click", move |_| App::boot(&app));
-    }
+    on_app_async(app, "start-btn", "click", |app| App::boot(app, None));
     for &(id, title, url, how) in DEMOS {
         if document().get_element_by_id(id).is_some() {
             on_app_async(app, id, "click", move |app| run_demo(app, title, url, how));

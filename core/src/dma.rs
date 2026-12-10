@@ -149,6 +149,9 @@ impl Dma {
             s.u32(&mut c.cur_count);
             s.u32(&mut c.latch);
             s.bool(&mut c.pending);
+            if s.is_loading() {
+                c.cur_count = c.cur_count.min(0x1_0000);
+            }
         }
     }
 }

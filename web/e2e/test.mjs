@@ -89,13 +89,17 @@ check(await waitFor(() => isPx(BTN_A, 'on'), 3000), 'KeyX lights button A on the
 await page.keyboard.up('KeyX');
 check(await waitFor(() => isPx(BTN_A, 'off'), 3000), 'releasing KeyX dims button A');
 
-// Save state (F5) while Start is held, release Start, Load state (F9)
+// Save state (F5) while Start is held, release Start, Load state (F9) -> Start is lit on canvas immediately!
 await page.keyboard.down('Enter');
 check(await waitFor(() => isPx(BTN_START, 'on'), 3000), 'Enter lights Start');
 await page.keyboard.press('F5');
 await page.waitForTimeout(250);
 await page.keyboard.up('Enter');
 check(await waitFor(() => isPx(BTN_START, 'off'), 3000), 'Start dims after release');
+await page.keyboard.press('Escape'); // Pause first so loaded frame isn't overwritten by unheld keys
+await page.keyboard.press('F9');
+check(await waitFor(() => isPx(BTN_START, 'on'), 3000), 'F9 Load state restores saved screen pixel');
+await page.keyboard.press('Escape');
 
 // Export state download check via Settings
 await page.click('#btn-settings');

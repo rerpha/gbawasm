@@ -543,8 +543,10 @@ fn swi_huffman(mut src: u32, mut dst: u32, bus: &mut Bus) {
     let mut out_word = 0u32;
     let mut shift = 0u32;
     let mut written = 0usize;
+    let mut max_words = out_len * 8 + 64;
 
-    while written < out_len {
+    while written < out_len && max_words > 0 {
+        max_words -= 1;
         let word = bus.read32(stream);
         stream = stream.wrapping_add(4);
         for bit_pos in (0..32).rev() {

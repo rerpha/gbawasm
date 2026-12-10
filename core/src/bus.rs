@@ -569,7 +569,7 @@ impl Bus {
         match off {
             0x000 => self.ppu.dispcnt = val,
             0x002 => self.ppu.greenswap = val & 1,
-            0x004 => self.ppu.dispstat = (self.ppu.dispstat & 0x0007) | (val & 0xFFF8),
+            0x004 => self.ppu.write_dispstat(val, &mut self.irq),
             0x006 => {} // VCOUNT is read-only
             0x008..=0x00E => {
                 let i = ((off - 0x008) / 2) as usize;

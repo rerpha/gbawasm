@@ -536,14 +536,14 @@ impl Cpu {
                 }
                 let alu = (op >> 21) & 0xF;
                 if (8..=11).contains(&alu) && (op & (1 << 20)) == 0 {
-                    return self.arm_psr(op, false);
+                    return self.arm_psr(op, false, bus);
                 }
                 self.arm_dp(op, false, bus)
             }
             0b001 => {
                 let alu = (op >> 21) & 0xF;
                 if (8..=11).contains(&alu) && (op & (1 << 20)) == 0 {
-                    return self.arm_psr(op, true);
+                    return self.arm_psr(op, true, bus);
                 }
                 self.arm_dp(op, true, bus)
             }
@@ -582,7 +582,7 @@ impl Cpu {
         }
     }
 
-    fn arm_psr(&mut self, op: u32, imm: bool) -> u32 {
+    fn arm_psr(&mut self, op: u32, imm: bool, bus: &mut Bus) -> u32 {
         let use_spsr = (op & (1 << 22)) != 0;
         if (op & (1 << 21)) == 0 {
             // MRS
@@ -609,11 +609,21 @@ impl Cpu {
                     self.spsr = (self.spsr & !mask) | (val & mask);
                 }
             } else {
+                let was_thumb = self.thumb();
                 let new_cpsr = (self.cpsr & !mask) | (val & mask);
                 if (mask & 0x1F) != 0 {
                     self.switch_mode((new_cpsr & 0x1F) | 0x10);
                 }
                 self.cpsr = (self.cpsr & !mask) | (val & mask) | 0x10;
+                if self.thumb() != was_thumb {
+                    let next_pc = self.current_pc.wrapping_add(4);
+                    if self.thumb() {
+                        self.branch_thumb(next_pc, bus);
+                    } else {
+                        self.branch_arm(next_pc, bus);
+                    }
+                    return 3;
+                }
             }
         }
         1
@@ -788,7 +798,17 @@ impl Cpu {
                 self.gpr[rd_idx] = res;
             }
         } else if set_s && rd_idx == 15 {
+            let was_thumb = self.thumb();
             self.restore_cpsr_from_spsr();
+            if self.thumb() != was_thumb {
+                let next_pc = self.current_pc.wrapping_add(4);
+                if self.thumb() {
+                    self.branch_thumb(next_pc, bus);
+                } else {
+                    self.branch_arm(next_pc, bus);
+                }
+                return 3;
+            }
         }
 
         if reg_shift { 2 } else { 1 }
@@ -889,11 +909,10 @@ impl Cpu {
         let eff = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
         let addr = if pre { eff } else { base };
 
-        if (!pre || wb) && rn != 15 && (!load || rn != rd) {
-            self.gpr[rn] = eff;
-        }
-
         if load {
+            if (!pre || wb) && rn != 15 && rn != rd {
+                self.gpr[rn] = eff;
+            }
             let val = match sh {
                 1 => {
                     let h = bus.read16(addr) as u32;
@@ -914,12 +933,17 @@ impl Cpu {
                 return 4;
             }
             self.gpr[rd] = val;
-        } else if sh == 1 {
-            let mut v = self.gpr[rd];
-            if rd == 15 {
-                v = v.wrapping_add(4);
+        } else {
+            if sh == 1 {
+                let mut v = self.gpr[rd];
+                if rd == 15 {
+                    v = v.wrapping_add(4);
+                }
+                bus.write16(addr, v as u16);
             }
-            bus.write16(addr, v as u16);
+            if (!pre || wb) && rn != 15 {
+                self.gpr[rn] = eff;
+            }
         }
         1 + bus.wait_cycles(addr, false)
     }
@@ -946,11 +970,10 @@ impl Cpu {
         let eff = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
         let addr = if pre { eff } else { base };
 
-        if (!pre || wb) && rn != 15 && (!load || rn != rd) {
-            self.gpr[rn] = eff;
-        }
-
         if load {
+            if (!pre || wb) && rn != 15 && rn != rd {
+                self.gpr[rn] = eff;
+            }
             let val = if byte {
                 bus.read8(addr) as u32
             } else {
@@ -970,6 +993,9 @@ impl Cpu {
                 bus.write8(addr, val as u8);
             } else {
                 bus.write32(addr, val);
+            }
+            if (!pre || wb) && rn != 15 {
+                self.gpr[rn] = eff;
             }
         }
         1 + bus.wait_cycles(addr, !byte)
@@ -1545,5 +1571,8 @@ impl Cpu {
         s.u64(&mut self.instructions);
         s.u8(&mut self.last_swi);
         s.bool(&mut self.branched);
+        if s.is_loading() {
+            self.cpsr |= 0x10;
+        }
     }
 }
