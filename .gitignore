@@ -1,4 +1,5 @@
 target/
+demos/target/
 node_modules/
 dist/
 *.wasm

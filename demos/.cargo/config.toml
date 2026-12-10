@@ -1,0 +1,6 @@
+[build]
+target = "thumbv4t-none-eabi"
+rustflags = ["-C", "link-arg=-Tlink.x"]
+
+[unstable]
+build-std = ["core"]
