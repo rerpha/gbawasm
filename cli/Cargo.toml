@@ -1,0 +1,15 @@
+[package]
+name = "gbawasm-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/rerpha/gbawasm"
+description = "Headless runner and test-ROM generator for gbawasm"
+
+[[bin]]
+name = "gbawasm-run"
+path = "src/main.rs"
+
+[dependencies]
+gbawasm-core = { path = "../core" }
+png = "0.17"

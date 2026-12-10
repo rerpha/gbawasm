@@ -1,0 +1,14 @@
+target/
+node_modules/
+dist/
+*.wasm
+*.gba
+*.GBA
+*.agb
+*.mb
+*.sav
+*.SAV
+bios/
+web/e2e/node_modules/
+test-assets/
+!demos/*/*.gba
