@@ -240,6 +240,72 @@ pub fn save_key_for_rom(rom: &[u8]) -> String {
     format!("sav/{}-{:012x}", code, hash & 0xFFFF_FFFF_FFFF)
 }
 
+/// Extract files from a standard `.zip` archive (Store & Deflate, via Central Directory).
+pub fn unpack_zip(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    const MAX_OUT: usize = 36 * 1024 * 1024;
+    if data.len() < 22 {
+        return Err("ZIP file is truncated".into());
+    }
+    // Locate End of Central Directory (PK\x05\x06) within the last 65 KiB
+    let search_start = data.len().saturating_sub(65558);
+    let eocd = (search_start..=data.len() - 22)
+        .rev()
+        .find(|&i| &data[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| "invalid or unsupported ZIP archive".to_string())?;
+
+    let u16_at = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as usize;
+
+    let count = u16_at(eocd + 10);
+    let mut cd = u32_at(eocd + 16);
+    let mut out = Vec::new();
+
+    for _ in 0..count.min(64) {
+        if cd + 46 > data.len() || &data[cd..cd + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16_at(cd + 10);
+        let comp_size = u32_at(cd + 20);
+        let uncomp_size = u32_at(cd + 24);
+        let name_len = u16_at(cd + 28);
+        let extra_len = u16_at(cd + 30);
+        let comment_len = u16_at(cd + 32);
+        let lfh = u32_at(cd + 42);
+        if cd + 46 + name_len > data.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&data[cd + 46..cd + 46 + name_len]).to_string();
+        cd += 46 + name_len + extra_len + comment_len;
+
+        if name.ends_with('/') || uncomp_size == 0 || uncomp_size > MAX_OUT {
+            continue;
+        }
+        if lfh + 30 > data.len() || &data[lfh..lfh + 4] != b"PK\x03\x04" {
+            return Err("corrupt ZIP local header".into());
+        }
+        let l_name = u16_at(lfh + 26);
+        let l_extra = u16_at(lfh + 28);
+        let start = lfh + 30 + l_name + l_extra;
+        let end = start.saturating_add(comp_size);
+        if end > data.len() {
+            return Err("truncated entry in ZIP archive".into());
+        }
+        let payload = &data[start..end];
+        let bytes = match method {
+            0 => payload.to_vec(),
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(payload, MAX_OUT)
+                .map_err(|_| format!("{}: deflate decompression failed", name))?,
+            m => return Err(format!("{}: unsupported ZIP compression method {}", name, m)),
+        };
+        let base_name = name.rsplit(['/', '\\']).next().unwrap_or(&name).to_string();
+        out.push((base_name, bytes));
+    }
+    if out.is_empty() {
+        return Err("ZIP archive contains no usable files".into());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +353,44 @@ mod tests {
         assert_eq!(gamepad_button(9), Some(START));
         assert_eq!(stick_to_dpad(-0.8, 0.8), LEFT | DOWN);
         assert_eq!(stick_to_dpad(0.2, -0.2), 0);
+    }
+
+    #[test]
+    fn zip_extraction_supports_stored_entries_and_rejects_garbage() {
+        // Minimal valid Stored ZIP containing "folder/test.gba" -> [1, 2, 3, 4, 5, 6, 7, 8]
+        let name = b"folder/test.gba";
+        let payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&payload);
+        // Central directory header
+        let cd_off = zip.len() as u32;
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&[0; 12]);
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_off;
+        // EOCD
+        zip.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let entries = unpack_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "test.gba");
+        assert_eq!(entries[0].1, payload);
+        assert!(unpack_zip(b"not a zip").is_err());
     }
 }

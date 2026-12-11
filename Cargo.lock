@@ -73,6 +73,7 @@ version = "0.1.0"
 dependencies = [
  "gbawasm-core",
  "js-sys",
+ "miniz_oxide 0.8.9",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

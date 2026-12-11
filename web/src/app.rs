@@ -392,7 +392,7 @@ impl App {
         self.fast_toggle = false;
         set_class("btn-fast", "primary", false);
         set_class("step-game", "done", false);
-        set_text("game-status", "Drop a .gba / .agb / .mb ROM (or .sav save file), or pick one here");
+        set_text("game-status", "Drop a .gba / .zip / .agb / .mb ROM (or .sav save file), or pick one here");
         set_disabled("start-btn", true);
         show("start", true);
         show("toolbar", false);
@@ -539,10 +539,25 @@ pub(crate) async fn forget_game(db: &IdbDatabase) {
 }
 
 pub(crate) fn handle_files(app: &Shared, files: Vec<(String, Vec<u8>)>, force_bios: bool, remember_it: bool) {
+    let mut expanded = Vec::with_capacity(files.len());
+    for (name, data) in files {
+        if data.starts_with(b"PK\x03\x04") || logic::ext(&name) == "zip" {
+            match logic::unpack_zip(&data) {
+                Ok(entries) => expanded.extend(entries),
+                Err(e) => {
+                    toast(&format!("{}: {}", name, e), "bad");
+                    return;
+                }
+            }
+        } else {
+            expanded.push((name, data));
+        }
+    }
+
     let mut picked_rom: Option<(String, Vec<u8>)> = None;
     let mut pending_sav: Option<(String, Vec<u8>)> = None;
 
-    for (name, data) in files {
+    for (name, data) in expanded {
         let kind = if force_bios { Kind::Bios } else { logic::classify(&name, &data) };
         match kind {
             Kind::Bios => {

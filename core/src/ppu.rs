@@ -103,9 +103,19 @@ impl Ppu {
     }
 
     #[inline]
-    pub fn vram_offset(addr: u32) -> usize {
+    pub fn vram_addr(&self, addr: u32) -> Option<usize> {
         let off = (addr as usize) & 0x1FFFF;
-        if off >= 0x18000 { off - 0x8000 } else { off }
+        if off >= 0x18000 {
+            // In bitmap modes, 0x06018000..0x0601BFFF routes to the OBJ decoder while that
+            // 16 KB bank is assigned to BG, so reads return 0 and writes are ignored.
+            if self.is_bitmap_mode() && off < 0x1C000 {
+                None
+            } else {
+                Some(off - 0x8000)
+            }
+        } else {
+            Some(off)
+        }
     }
 
     pub fn write_dispstat(&mut self, val: u16, irq: &mut Irq) {
@@ -351,6 +361,16 @@ impl Ppu {
 
             self.fb[y * SCREEN_W + x] = out;
         }
+
+        if (self.greenswap & 1) != 0 {
+            let base = y * SCREEN_W;
+            for x in (0..SCREEN_W).step_by(2) {
+                let a = self.fb[base + x];
+                let b = self.fb[base + x + 1];
+                self.fb[base + x] = (a & !0x03E0) | (b & 0x03E0);
+                self.fb[base + x + 1] = (b & !0x03E0) | (a & 0x03E0);
+            }
+        }
     }
 
     fn render_reg_bg(&self, b: usize, y: usize, out: &mut [Option<u16>; SCREEN_W]) {
@@ -516,9 +536,10 @@ impl Ppu {
     ) {
         let one_dim = (self.dispcnt & (1 << 6)) != 0;
         let bitmap = self.is_bitmap_mode();
-        let mos_x = (((self.mosaic >> 8) & 0xF) as i32) + 1;
+        let mos_x = (((self.mosaic >> 8) & 0xF) as usize) + 1;
         let mos_y = (((self.mosaic >> 12) & 0xF) as i32) + 1;
         let yi = y as i32;
+        let mut obj_mos = [false; SCREEN_W];
 
         // Iterate 127..=0 so lower OAM index wins ties at equal priority
         for i in (0..128).rev() {
@@ -593,15 +614,9 @@ impl Ppu {
 
             for lx in x_start..x_end {
                 let screen_x = (sx + lx) as usize;
-                let eff_lx = if mosaic_on {
-                    let mx = (sx + lx) - ((sx + lx).rem_euclid(mos_x));
-                    (mx - sx).clamp(0, box_w - 1)
-                } else {
-                    lx
-                };
 
                 let (tx, ty) = if is_affine {
-                    let dx = eff_lx - box_w / 2;
+                    let dx = lx - box_w / 2;
                     let dy = local_y - box_h / 2;
                     let ux = ((pa * dx + pb * dy) >> 8) + w / 2;
                     let uy = ((pc * dx + pd * dy) >> 8) + h / 2;
@@ -610,7 +625,7 @@ impl Ppu {
                     }
                     (ux, uy)
                 } else {
-                    let ux = if (a1 & (1 << 12)) != 0 { w - 1 - eff_lx } else { eff_lx };
+                    let ux = if (a1 & (1 << 12)) != 0 { w - 1 - lx } else { lx };
                     let uy = if (a1 & (1 << 13)) != 0 { h - 1 - local_y } else { local_y };
                     (ux, uy)
                 };
@@ -657,6 +672,22 @@ impl Ppu {
                     obj_color[screen_x] = Some(self.pal_obj(cidx));
                     obj_prio[screen_x] = prio;
                     obj_semi[screen_x] = gfx_mode == 1;
+                    obj_mos[screen_x] = mosaic_on;
+                }
+            }
+        }
+
+        if mos_x > 1 {
+            let mut latch = (None, 4u8, false, false);
+            for x in 0..SCREEN_W {
+                if x.is_multiple_of(mos_x) {
+                    latch = (obj_color[x], obj_prio[x], obj_semi[x], obj_mos[x]);
+                } else if obj_mos[x] || (latch.3 && (obj_color[x].is_none() || latch.1 < obj_prio[x])) {
+                    obj_color[x] = latch.0;
+                    obj_prio[x] = latch.1;
+                    obj_semi[x] = latch.2;
+                } else {
+                    latch = (obj_color[x], obj_prio[x], obj_semi[x], obj_mos[x]);
                 }
             }
         }

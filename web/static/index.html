@@ -221,9 +221,9 @@
           <div class="num">★</div>
           <div class="body">
             <div class="title">Cartridge ROM</div>
-            <div class="status" id="game-status">Drop a .gba / .agb / .mb ROM (or .sav save file), or pick one here</div>
+            <div class="status" id="game-status">Drop a .gba / .zip / .agb / .mb ROM (or .sav save file), or pick one here</div>
           </div>
-          <label class="btn">Choose…<input type="file" id="game-input" multiple accept=".gba,.agb,.mb,.bin,.sav,.srm,.gbastate"></label>
+          <label class="btn">Choose…<input type="file" id="game-input" multiple></label>
         </div>
 
         <div class="actions">
@@ -308,7 +308,7 @@
       <div><b>Backup memory (.sav)</b> — SRAM, Flash 64K/128K &amp; EEPROM</div>
       <div class="row">
         <button class="btn" id="sav-export">Export .sav</button>
-        <label class="btn">Import .sav<input type="file" id="sav-import" accept=".sav,.srm"></label>
+        <label class="btn">Import .sav<input type="file" id="sav-import"></label>
         <button class="btn" id="sav-clear">Erase .sav</button>
         <button class="btn" id="state-export">Export state</button>
       </div>
@@ -316,7 +316,7 @@
     <div class="opt" style="margin-top:8px"><span>Solar sensor sunlight</span><input type="range" id="opt-solar" min="0" max="200" value="120"></div>
     <h3>BIOS &amp; storage</h3>
     <div class="opt"><span id="bios-status" style="color:var(--dim);font-size:13px">Built-in free BIOS active (optional: load your 16 KB gba_bios.bin)</span>
-      <label class="btn">Load BIOS…<input type="file" id="bios-input" accept=".bin"></label></div>
+      <label class="btn">Load BIOS…<input type="file" id="bios-input"></label></div>
     <div class="opt"><span>Boot through custom BIOS animation</span><input type="checkbox" id="opt-boot-bios"></div>
     <div class="opt"><span>Remember the last game for “Continue”</span><input type="checkbox" id="opt-remember" checked></div>
     <div class="row"><button class="btn" id="forget-bios">Use built-in BIOS</button></div>

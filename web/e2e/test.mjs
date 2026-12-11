@@ -75,6 +75,11 @@ await page.waitForSelector('#start');
 check(await visible('#start'), 'start card shown on first visit');
 check(!(await visible('#toolbar')), 'toolbar hidden before a game runs');
 check(await page.$eval('#start-btn', (b) => b.disabled), 'Start button disabled without a ROM');
+// iOS Safari greys out custom extensions (.gba/.sav) if <input type="file"> sets accept="..."
+check(
+  await page.evaluate(() => ['#game-input', '#sav-import', '#bios-input'].every((s) => !document.querySelector(s).hasAttribute('accept'))),
+  'file inputs omit accept attribute so iOS Files allows picking .gba and .sav files',
+);
 
 // 2. Built-in Controller demo + live keyboard input
 // BGR555 expand: ON = (31, 26, 6) -> [255, 214, 49], OFF = (5, 6, 9) -> [41, 49, 74]
@@ -164,9 +169,36 @@ await page.click('#continue-btn');
 check(await waitFor(demoOnScreen, 8000), '"Continue" boots remembered ROM from IndexedDB');
 await page.click('#btn-eject');
 
-// Drop a ROM via DragEvent
+// Drop a ROM via DragEvent, and also verify .zip ROM archives boot directly!
 await dropFiles([testFile('demo.gba')]);
 check(await waitFor(demoOnScreen, 8000), 'drag-and-drop boots .gba ROM');
+await page.click('#btn-eject');
+
+// Build a Stored .zip in memory containing demo.gba and drop it
+await page.evaluate((b64) => {
+  const rom = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const name = new TextEncoder().encode('demo.gba');
+  const zip = new Uint8Array(30 + name.length + rom.length + 46 + name.length + 22);
+  const dv = new DataView(zip.buffer);
+  let p = 0;
+  dv.setUint32(p, 0x04034b50, true); dv.setUint16(p + 4, 20, true);
+  dv.setUint32(p + 18, rom.length, true); dv.setUint32(p + 22, rom.length, true);
+  dv.setUint16(p + 26, name.length, true); p += 30;
+  zip.set(name, p); p += name.length;
+  zip.set(rom, p); p += rom.length;
+  const cdOff = p;
+  dv.setUint32(p, 0x02014b50, true); dv.setUint16(p + 4, 20, true); dv.setUint16(p + 6, 20, true);
+  dv.setUint32(p + 20, rom.length, true); dv.setUint32(p + 24, rom.length, true);
+  dv.setUint16(p + 28, name.length, true); p += 46;
+  zip.set(name, p); p += name.length;
+  const cdSize = p - cdOff;
+  dv.setUint32(p, 0x06054b50, true); dv.setUint16(p + 8, 1, true); dv.setUint16(p + 10, 1, true);
+  dv.setUint32(p + 12, cdSize, true); dv.setUint32(p + 16, cdOff, true);
+  const dt = new DataTransfer();
+  dt.items.add(new File([zip], 'demo.zip'));
+  window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+}, fs.readFileSync(testFile('demo.gba')).toString('base64'));
+check(await waitFor(demoOnScreen, 8000), 'dropping a .zip archive extracts and boots the .gba ROM');
 
 check(errors.length === 0, `zero browser console/page errors (${errors.length})`);
 if (errors.length) console.error(errors);

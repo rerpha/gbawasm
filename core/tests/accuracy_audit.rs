@@ -185,6 +185,48 @@ fn byte_writes_to_write_only_io_preserve_other_byte_and_dma_self_disable_stops()
 }
 
 #[test]
+fn greenswap_bitmap_vram_mirror_haltcnt_protection_and_rom_dma_increment() {
+    let mut g = Gba::new();
+    let mut rom = vec![0u8; 0x200];
+    rom[0x100..0x108].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    g.load_rom(&rom, false, false).unwrap();
+
+    // 1. HALTCNT and POSTFLG writes outside BIOS (PC >= 0x4000) are ignored; POSTFLG bit 0 is set-once
+    g.bus.cpu_pc = 0x0800_0000;
+    g.bus.write8(0x0400_0301, 0x00);
+    assert!(!g.bus.irq.halted, "HALTCNT write from user ROM is ignored");
+    g.bus.cpu_pc = 0x0000_0100;
+    g.bus.write8(0x0400_0300, 0x00);
+    assert_eq!(g.bus.irq.postflg, 1, "POSTFLG bit 0 cannot be cleared back to 0");
+
+    // 2. Bitmap mode VRAM mirror: 0x06018000..0x0601BFFF is unmapped in Mode 3, mapped in Mode 0
+    g.bus.ppu.dispcnt = 0;
+    g.bus.write16(0x0601_0000, 0x1234);
+    assert_eq!(g.bus.read16(0x0601_8000), 0x1234);
+    g.bus.ppu.dispcnt = 3 | (1 << 10);
+    assert_eq!(g.bus.read16(0x0601_8000), 0x0000, "unmapped in bitmap mode");
+    g.bus.write16(0x0601_8000, 0x5678);
+    assert_eq!(g.bus.read16(0x0601_0000), 0x1234, "bitmap-mode write to 0x06018000 discarded");
+
+    // 3. GREENSWAP swaps 5-bit green channel between even/odd pixels
+    g.bus.write16(0x0600_0000, 0x03E0); // x=0: pure green
+    g.bus.write16(0x0600_0002, 0x001F); // x=1: pure red
+    g.bus.write16(0x0400_0002, 1);      // GREENSWAP = 1
+    g.bus.ppu.render_scanline(0);
+    assert_eq!(g.bus.ppu.fb[0], 0x0000);
+    assert_eq!(g.bus.ppu.fb[1], 0x03FF);
+
+    // 4. Game Pak ROM DMA always increments source even when src_ctrl == Fixed (2)
+    g.bus.write32(0x0400_00D4, 0x0800_0100);
+    g.bus.write32(0x0400_00D8, 0x0200_0000);
+    g.bus.write16(0x0400_00DC, 2);
+    g.bus.write16(0x0400_00DE, 0x8400 | (2 << 7)); // Enable, 32-bit, src_ctrl=2 (Fixed)
+    g.bus.step_dma();
+    assert_eq!(g.bus.read32(0x0200_0000), 0x4433_2211);
+    assert_eq!(g.bus.read32(0x0200_0004), 0x8877_6655, "ROM DMA incremented despite Fixed src_ctrl");
+}
+
+#[test]
 fn mutated_save_states_that_load_still_run_frames_without_panicking() {
     let mut g = Gba::new();
     g.bus.write32(0x0300_0000, 0xEAFF_FFFE);

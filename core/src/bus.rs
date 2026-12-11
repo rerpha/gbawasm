@@ -222,8 +222,10 @@ impl Bus {
                 let rem = self.dma.ch[i].cur_count;
                 let saddr = self.dma.ch[i].cur_src;
                 let daddr = self.dma.ch[i].cur_dst;
+                // Game Pak ROM addresses (0x08000000..0x0DFFFFFF) always increment during DMA
+                let eff_src_delta = if (0x0800_0000..0x0E00_0000).contains(&saddr) { step } else { src_delta };
                 // Advance pointers before the write so a mid-transfer self-re-enable sees its new state cleanly
-                self.dma.ch[i].cur_src = saddr.wrapping_add(src_delta as u32);
+                self.dma.ch[i].cur_src = saddr.wrapping_add(eff_src_delta as u32);
                 self.dma.ch[i].cur_dst = daddr.wrapping_add(dst_delta as u32);
 
                 if is_32 {
@@ -310,10 +312,10 @@ impl Bus {
                 ((v >> ((addr & 1) * 8)) & 0xFF) as u8
             }
             0x05 => self.ppu.pram[(addr as usize) & (PRAM_SIZE - 1)],
-            0x06 => {
-                let off = Ppu::vram_offset(addr);
-                if off < VRAM_SIZE { self.ppu.vram[off] } else { 0 }
-            }
+            0x06 => match self.ppu.vram_addr(addr) {
+                Some(off) if off < VRAM_SIZE => self.ppu.vram[off],
+                _ => 0,
+            },
             0x07 => self.ppu.oam[(addr as usize) & (OAM_SIZE - 1)],
             0x08..=0x0D => {
                 let h = self.read16(addr & !1);
@@ -352,10 +354,10 @@ impl Bus {
                 let o = (a as usize) & (PRAM_SIZE - 1);
                 u16::from_le_bytes([self.ppu.pram[o], self.ppu.pram[o + 1]])
             }
-            0x06 => {
-                let o = Ppu::vram_offset(a);
-                if o + 1 < VRAM_SIZE { u16::from_le_bytes([self.ppu.vram[o], self.ppu.vram[o + 1]]) } else { 0 }
-            }
+            0x06 => match self.ppu.vram_addr(a) {
+                Some(o) if o + 1 < VRAM_SIZE => u16::from_le_bytes([self.ppu.vram[o], self.ppu.vram[o + 1]]),
+                _ => 0,
+            },
             0x07 => {
                 let o = (a as usize) & (OAM_SIZE - 1);
                 u16::from_le_bytes([self.ppu.oam[o], self.ppu.oam[o + 1]])
@@ -428,11 +430,12 @@ impl Bus {
             }
             0x06 => {
                 // 8-bit writes to BG VRAM duplicate the byte; OBJ VRAM ignores 8-bit writes
-                let o = Ppu::vram_offset(addr & !1);
-                let obj_start = if self.ppu.is_bitmap_mode() { 0x14000 } else { 0x10000 };
-                if o < obj_start {
-                    self.ppu.vram[o] = val;
-                    self.ppu.vram[o + 1] = val;
+                if let Some(o) = self.ppu.vram_addr(addr & !1) {
+                    let obj_start = if self.ppu.is_bitmap_mode() { 0x14000 } else { 0x10000 };
+                    if o < obj_start {
+                        self.ppu.vram[o] = val;
+                        self.ppu.vram[o + 1] = val;
+                    }
                 }
             }
             0x07 => {} // OAM ignores 8-bit writes
@@ -462,10 +465,11 @@ impl Bus {
                 self.ppu.pram[o + 1] = hi;
             }
             0x06 => {
-                let o = Ppu::vram_offset(a);
-                if o + 1 < VRAM_SIZE {
-                    self.ppu.vram[o] = lo;
-                    self.ppu.vram[o + 1] = hi;
+                if let Some(o) = self.ppu.vram_addr(a) {
+                    if o + 1 < VRAM_SIZE {
+                        self.ppu.vram[o] = lo;
+                        self.ppu.vram[o + 1] = hi;
+                    }
                 }
             }
             0x07 => {
@@ -566,8 +570,10 @@ impl Bus {
         match off {
             0x0A0..=0x0A3 => self.apu.fifo_a.push_byte(val as i8),
             0x0A4..=0x0A7 => self.apu.fifo_b.push_byte(val as i8),
-            0x300 => self.irq.postflg = val & 1,
-            0x301 => {
+            0x300 if self.cpu_pc < BIOS_SIZE as u32 => {
+                self.irq.postflg |= val & 1;
+            }
+            0x301 if self.cpu_pc < BIOS_SIZE as u32 => {
                 if (val & 0x80) == 0 {
                     self.irq.halted = true;
                 } else {
@@ -575,6 +581,7 @@ impl Bus {
                     self.irq.halted = true;
                 }
             }
+            0x300 | 0x301 => {} // Ignored outside BIOS
             0xFFF600..=0xFFF6FF => {
                 self.mgba_buf[(off - 0xFFF600) as usize] = val;
             }
@@ -733,19 +740,17 @@ impl Bus {
             }
             0x204 => self.waitcnt = val & 0x7FFF,
             0x208 => self.irq.ime = (val & 1) != 0,
-            0x300 => {
-                self.irq.postflg = (val & 1) as u8;
+            0x300 if self.cpu_pc < BIOS_SIZE as u32 => {
+                self.irq.postflg |= (val & 1) as u8;
                 let haltcnt = (val >> 8) as u8;
-                if (val & 0xFF00) != 0 || addr == 0x0400_0300 {
-                    // Only 16-bit write to 0x300 touches 0x301 too!
-                    if (haltcnt & 0x80) == 0 {
-                        self.irq.halted = true;
-                    } else {
-                        self.irq.stopped = true;
-                        self.irq.halted = true;
-                    }
+                if (haltcnt & 0x80) == 0 {
+                    self.irq.halted = true;
+                } else {
+                    self.irq.stopped = true;
+                    self.irq.halted = true;
                 }
             }
+            0x300 => {} // POSTFLG/HALTCNT ignored outside BIOS
             0x800 => self.memcnt_lo = val,
             0x802 => self.memcnt_hi = val,
             // mGBA debug print interface
