@@ -84,6 +84,7 @@ check(
 // 2. Built-in Controller demo + live keyboard input
 // BGR555 expand: ON = (31, 26, 6) -> [255, 214, 49], OFF = (5, 6, 9) -> [41, 49, 74]
 const BTN_A = { x: 206, y: 76, on: [255, 214, 49], off: [41, 49, 74] };
+const BTN_B = { x: 184, y: 88, on: [255, 214, 49], off: [41, 49, 74] };
 const BTN_START = { x: 132, y: 132, on: [255, 214, 49], off: [41, 49, 74] };
 const isPx = async (b, which) => JSON.stringify(await canvasPx(b.x, b.y)) === JSON.stringify(b[which]);
 
@@ -93,6 +94,32 @@ await page.keyboard.down('KeyX');
 check(await waitFor(() => isPx(BTN_A, 'on'), 3000), 'KeyX lights button A on the GBA canvas');
 await page.keyboard.up('KeyX');
 check(await waitFor(() => isPx(BTN_A, 'off'), 3000), 'releasing KeyX dims button A');
+
+// On-screen touch controls: tap A, slide finger onto B, lift finger
+await page.click('#btn-touch');
+await page.evaluate(() => {
+  const aEl = document.querySelector('#touch [data-btn="1"]');
+  const ra = aEl.getBoundingClientRect();
+  aEl.dispatchEvent(new PointerEvent('pointerdown', {
+    pointerId: 7, bubbles: true, cancelable: true, clientX: ra.left + ra.width / 2, clientY: ra.top + ra.height / 2,
+  }));
+});
+check(await waitFor(() => isPx(BTN_A, 'on'), 3000), 'touch pointerdown on A lights A');
+await page.evaluate(() => {
+  const aEl = document.querySelector('#touch [data-btn="1"]');
+  const bEl = document.querySelector('#touch [data-btn="2"]');
+  const rb = bEl.getBoundingClientRect();
+  aEl.dispatchEvent(new PointerEvent('pointermove', {
+    pointerId: 7, bubbles: true, cancelable: true, clientX: rb.left + rb.width / 2, clientY: rb.top + rb.height / 2,
+  }));
+});
+check(await waitFor(async () => (await isPx(BTN_B, 'on')) && (await isPx(BTN_A, 'off')), 3000), 'sliding finger from A to B switches held button');
+await page.evaluate(() => {
+  const aEl = document.querySelector('#touch [data-btn="1"]');
+  aEl.dispatchEvent(new PointerEvent('pointerup', { pointerId: 7, bubbles: true, cancelable: true }));
+});
+check(await waitFor(() => isPx(BTN_B, 'off'), 3000), 'lifting finger releases B');
+await page.click('#btn-touch');
 
 // Save state (F5) while Start is held, release Start, Load state (F9) -> Start is lit on canvas immediately!
 await page.keyboard.down('Enter');

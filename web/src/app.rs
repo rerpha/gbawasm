@@ -151,7 +151,8 @@ impl App {
         if self.audio.is_none() {
             let opts = AudioContextOptions::new();
             opts.set_sample_rate(AUDIO_RATE);
-            if let Ok(ctx) = AudioContext::new_with_context_options(&opts) {
+            let ctx = AudioContext::new_with_context_options(&opts).or_else(|_| AudioContext::new());
+            if let Ok(ctx) = ctx {
                 if let Ok(gain) = ctx.create_gain() {
                     let _ = gain.connect_with_audio_node(&ctx.destination());
                     self.audio = Some((ctx, gain));

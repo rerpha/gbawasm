@@ -148,20 +148,31 @@ async fn run_demo(app: Shared, title: &'static str, url: &'static str, how: &'st
 }
 
 fn start_card(app: &Shared) {
+    // Unlock WebAudio synchronously inside user gestures before async file/fetch work (needed on iOS Safari)
+    on_app(app, "step-game", "pointerdown", |a| a.ensure_audio());
     on_id("game-input", "change", |_| set_text("game-status", "Reading file…"));
     on_files(app, "game-input", |app, files| handle_files(app, files, false, true));
-    on_app_async(app, "start-btn", "click", |app| App::boot(app, None));
+    on_app_async(app, "start-btn", "click", |app| {
+        app.borrow_mut().ensure_audio();
+        App::boot(app, None)
+    });
     for &(id, title, url, how) in DEMOS {
         if document().get_element_by_id(id).is_some() {
-            on_app_async(app, id, "click", move |app| run_demo(app, title, url, how));
+            on_app_async(app, id, "click", move |app| {
+                app.borrow_mut().ensure_audio();
+                run_demo(app, title, url, how)
+            });
         }
     }
-    on_app_async(app, "continue-btn", "click", |app| async move {
-        let Some(db) = app.borrow().db.clone() else { return };
-        let title = idb::get_string(&db, "last/title").await.unwrap_or_else(|| "Game.gba".into());
-        match idb::get_bytes(&db, "last/rom").await {
-            Some(rom) => handle_files(&app, vec![(title, rom)], false, false),
-            None => toast("Saved game data not found; please load the ROM again", "bad"),
+    on_app_async(app, "continue-btn", "click", |app| {
+        app.borrow_mut().ensure_audio();
+        async move {
+            let Some(db) = app.borrow().db.clone() else { return };
+            let title = idb::get_string(&db, "last/title").await.unwrap_or_else(|| "Game.gba".into());
+            match idb::get_bytes(&db, "last/rom").await {
+                Some(rom) => handle_files(&app, vec![(title, rom)], false, false),
+                None => toast("Saved game data not found; please load the ROM again", "bad"),
+            }
         }
     });
     on_app_async(app, "continue-forget", "click", |app| async move {
@@ -335,31 +346,67 @@ fn touch_controls(app: &Shared) {
         }
     });
 
-    let buttons = document().query_selector_all("#touch [data-btn]").unwrap();
-    for k in 0..buttons.length() {
-        let node: Element = buttons.item(k).unwrap().dyn_into().unwrap();
-        let bit: u16 = node.get_attribute("data-btn").and_then(|v| v.parse().ok()).unwrap_or(0);
-        for (ev, down) in [("pointerdown", true), ("pointerup", false), ("pointercancel", false), ("pointerleave", false)] {
-            let (app, button) = (app.clone(), node.clone());
-            on(&node, ev, move |e| {
-                e.prevent_default();
-                if down {
-                    if let Ok(pe) = e.dyn_into::<web_sys::PointerEvent>() {
-                        let _ = button.set_pointer_capture(pe.pointer_id());
-                    }
-                }
-                let _ = button.class_list().toggle_with_force("held", down);
-                if let Ok(mut a) = app.try_borrow_mut() {
-                    if down {
-                        a.touch |= bit;
-                    } else {
-                        a.touch &= !bit;
-                    }
-                }
-            });
+    // Multi-touch pointer tracking across #touch: supports thumb-sliding across
+    // D-pad / B-A buttons without dropping other held fingers.
+    let active: Rc<RefCell<std::collections::HashMap<i32, u16>>> = Rc::new(RefCell::new(Default::default()));
+    let sync_touch = |app: &Shared, map: &std::collections::HashMap<i32, u16>| {
+        let mask = map.values().fold(0u16, |acc, &b| acc | b);
+        if let Ok(mut a) = app.try_borrow_mut() {
+            a.touch = mask;
+            if mask != 0 && a.running && !a.paused {
+                a.ensure_audio();
+            }
         }
-        on(&node, "contextmenu", |e| e.prevent_default());
+        let buttons = document().query_selector_all("#touch [data-btn]").unwrap();
+        for k in 0..buttons.length() {
+            let node: Element = buttons.item(k).unwrap().dyn_into().unwrap();
+            let bit: u16 = node.get_attribute("data-btn").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let _ = node.class_list().toggle_with_force("held", (mask & bit) != 0);
+        }
+    };
+
+    let btn_at = |x: i32, y: i32| -> Option<u16> {
+        let hit = document().element_from_point(x as f32, y as f32)?;
+        let btn = hit.closest("#touch [data-btn]").ok().flatten()?;
+        btn.get_attribute("data-btn")?.parse().ok()
+    };
+
+    let touch_el = el("touch");
+    for ev in ["pointerdown", "pointermove", "pointerup", "pointercancel"] {
+        let (app, active) = (app.clone(), active.clone());
+        on_active(&touch_el, ev, move |e| {
+            let Ok(pe) = e.dyn_into::<web_sys::PointerEvent>() else { return };
+            let pid = pe.pointer_id();
+            match ev {
+                "pointerdown" => {
+                    if let Some(bit) = btn_at(pe.client_x(), pe.client_y()) {
+                        pe.prevent_default();
+                        if let Some(t) = pe.target().and_then(|t| t.dyn_into::<Element>().ok()) {
+                            let _ = t.set_pointer_capture(pid);
+                        }
+                        active.borrow_mut().insert(pid, bit);
+                        sync_touch(&app, &active.borrow());
+                    }
+                }
+                "pointermove" => {
+                    if active.borrow().contains_key(&pid) {
+                        pe.prevent_default();
+                        if let Some(bit) = btn_at(pe.client_x(), pe.client_y()) {
+                            active.borrow_mut().insert(pid, bit);
+                            sync_touch(&app, &active.borrow());
+                        }
+                    }
+                }
+                _ => {
+                    if active.borrow_mut().remove(&pid).is_some() {
+                        pe.prevent_default();
+                        sync_touch(&app, &active.borrow());
+                    }
+                }
+            }
+        });
     }
+    on(&touch_el, "contextmenu", |e| e.prevent_default());
 }
 
 fn keyboard(app: &Shared) {
@@ -412,7 +459,11 @@ fn keyboard(app: &Shared) {
                     if running {
                         e.prevent_default();
                     }
-                    app.borrow_mut().keys |= b;
+                    let mut a = app.borrow_mut();
+                    a.keys |= b;
+                    if running && !a.paused {
+                        a.ensure_audio();
+                    }
                 }
             }
         }
@@ -497,8 +548,11 @@ fn window_events(app: &Shared) {
     on(&w, "beforeunload", move |_| app2.borrow_mut().flush_cart_save(true));
     let app2 = app.clone();
     on(&document(), "visibilitychange", move |_| {
+        let mut a = app2.borrow_mut();
         if document().hidden() {
-            app2.borrow_mut().flush_cart_save(false);
+            a.flush_cart_save(false);
+        } else if a.running && !a.paused {
+            a.ensure_audio();
         }
     });
 }
