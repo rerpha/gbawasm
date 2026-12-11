@@ -332,6 +332,63 @@ fn cart_saves(app: &Shared) {
     });
 }
 
+fn eval_touch_point(px: f64, py: f64) -> u16 {
+    let mut mask = 0u16;
+
+    // 1. 8-way GBA SP Cross D-pad (supports simultaneous diagonals & thumb rolling)
+    let dr = el("dpad-pad").get_bounding_client_rect();
+    if dr.width() > 0.0 {
+        let radius = dr.width() * 0.5;
+        let nx = (px - (dr.left() + radius)) / radius;
+        let ny = (py - (dr.top() + radius)) / radius;
+        mask |= logic::dpad_octant(nx, ny);
+    }
+
+    // 2. GBA SP B+A recessed cluster (supports single-thumb B+A chord on the bridge!)
+    let br = el("btn-b").get_bounding_client_rect();
+    let ar = el("btn-a").get_bounding_client_rect();
+    if br.width() > 0.0 && ar.width() > 0.0 {
+        let r = br.width() * 0.5;
+        mask |= logic::ab_chord(
+            px,
+            py,
+            br.left() + r,
+            br.top() + br.height() * 0.5,
+            ar.left() + ar.width() * 0.5,
+            ar.top() + ar.height() * 0.5,
+            r,
+        );
+    }
+
+    // 3. L, R, START, SELECT pads (generous 8px swipe margin)
+    let pads = document().query_selector_all("#touch [data-pad-btn]").unwrap();
+    for k in 0..pads.length() {
+        let node: Element = pads.item(k).unwrap().dyn_into().unwrap();
+        let r = node.get_bounding_client_rect();
+        if r.width() > 0.0 && logic::rect_hit(px, py, r.left(), r.top(), r.width(), r.height(), 8.0) {
+            if let Some(bit) = node.get_attribute("data-pad-btn").and_then(|v| v.parse::<u16>().ok()) {
+                mask |= bit;
+            }
+        }
+    }
+    mask
+}
+
+fn apply_touch_mask(app: &Shared, mask: u16) {
+    if let Ok(mut a) = app.try_borrow_mut() {
+        a.touch = mask;
+        if mask != 0 && a.running && !a.paused {
+            a.ensure_audio();
+        }
+    }
+    let visual = document().query_selector_all("#touch [data-vis-bit]").unwrap();
+    for k in 0..visual.length() {
+        let node: Element = visual.item(k).unwrap().dyn_into().unwrap();
+        let bit: u16 = node.get_attribute("data-vis-bit").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let _ = node.class_list().toggle_with_force("held", (mask & bit) != 0);
+    }
+}
+
 fn touch_controls(app: &Shared) {
     let shown = match storage().and_then(|s| s.get_item("gba-touch").ok().flatten()).as_deref() {
         Some("1") => true,
@@ -346,64 +403,66 @@ fn touch_controls(app: &Shared) {
         }
     });
 
-    // Multi-touch pointer tracking across #touch: supports thumb-sliding across
-    // D-pad / B-A buttons without dropping other held fingers.
-    let active: Rc<RefCell<std::collections::HashMap<i32, u16>>> = Rc::new(RefCell::new(Default::default()));
-    let sync_touch = |app: &Shared, map: &std::collections::HashMap<i32, u16>| {
-        let mask = map.values().fold(0u16, |acc, &b| acc | b);
-        if let Ok(mut a) = app.try_borrow_mut() {
-            a.touch = mask;
-            if mask != 0 && a.running && !a.paused {
-                a.ensure_audio();
-            }
-        }
-        let buttons = document().query_selector_all("#touch [data-btn]").unwrap();
-        for k in 0..buttons.length() {
-            let node: Element = buttons.item(k).unwrap().dyn_into().unwrap();
-            let bit: u16 = node.get_attribute("data-btn").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let _ = node.class_list().toggle_with_force("held", (mask & bit) != 0);
-        }
-    };
-
-    let btn_at = |x: i32, y: i32| -> Option<u16> {
-        let hit = document().element_from_point(x as f32, y as f32)?;
-        let btn = hit.closest("#touch [data-btn]").ok().flatten()?;
-        btn.get_attribute("data-btn")?.parse().ok()
-    };
-
     let touch_el = el("touch");
+
+    // Multi-touch finger tracking via TouchEvent.touches: recomputes the union of
+    // all active fingers geometrically on every move, so swiping across D-pad
+    // diagonals, B+A chords, or shoulders activates/deactivates with zero lag.
+    for ev in ["touchstart", "touchmove", "touchend", "touchcancel"] {
+        let app = app.clone();
+        on_active(&touch_el, ev, move |e| {
+            let Ok(te) = e.dyn_into::<web_sys::TouchEvent>() else { return };
+            te.prevent_default();
+            let list = te.touches();
+            let mut mask = 0u16;
+            for i in 0..list.length() {
+                if let Some(t) = list.get(i) {
+                    mask |= eval_touch_point(t.client_x() as f64, t.client_y() as f64);
+                }
+            }
+            apply_touch_mask(&app, mask);
+        });
+    }
+
+    // Desktop mouse / non-touch pointer fallback for testing & stylus/2-in-1 laptops
+    let pointers: Rc<RefCell<std::collections::HashMap<i32, (f64, f64)>>> = Rc::new(RefCell::new(Default::default()));
     for ev in ["pointerdown", "pointermove", "pointerup", "pointercancel"] {
-        let (app, active) = (app.clone(), active.clone());
+        let (app, pointers) = (app.clone(), pointers.clone());
         on_active(&touch_el, ev, move |e| {
             let Ok(pe) = e.dyn_into::<web_sys::PointerEvent>() else { return };
+            if pe.pointer_type() == "touch" {
+                return; // Handled natively by TouchEvent above
+            }
             let pid = pe.pointer_id();
+            let (px, py) = (pe.client_x() as f64, pe.client_y() as f64);
             match ev {
                 "pointerdown" => {
-                    if let Some(bit) = btn_at(pe.client_x(), pe.client_y()) {
+                    let hit = eval_touch_point(px, py);
+                    if hit != 0 {
                         pe.prevent_default();
                         if let Some(t) = pe.target().and_then(|t| t.dyn_into::<Element>().ok()) {
                             let _ = t.set_pointer_capture(pid);
                         }
-                        active.borrow_mut().insert(pid, bit);
-                        sync_touch(&app, &active.borrow());
+                        pointers.borrow_mut().insert(pid, (px, py));
                     }
                 }
                 "pointermove" => {
-                    if active.borrow().contains_key(&pid) {
+                    if pointers.borrow().contains_key(&pid) {
                         pe.prevent_default();
-                        if let Some(bit) = btn_at(pe.client_x(), pe.client_y()) {
-                            active.borrow_mut().insert(pid, bit);
-                            sync_touch(&app, &active.borrow());
-                        }
+                        pointers.borrow_mut().insert(pid, (px, py));
+                    } else {
+                        return;
                     }
                 }
                 _ => {
-                    if active.borrow_mut().remove(&pid).is_some() {
-                        pe.prevent_default();
-                        sync_touch(&app, &active.borrow());
+                    if pointers.borrow_mut().remove(&pid).is_none() {
+                        return;
                     }
+                    pe.prevent_default();
                 }
             }
+            let mask = pointers.borrow().values().fold(0u16, |acc, &(x, y)| acc | eval_touch_point(x, y));
+            apply_touch_mask(&app, mask);
         });
     }
     on(&touch_el, "contextmenu", |e| e.prevent_default());

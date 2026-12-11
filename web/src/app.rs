@@ -149,12 +149,26 @@ impl App {
     // ---------------------------------------------------------- audio/video
     pub(crate) fn ensure_audio(&mut self) {
         if self.audio.is_none() {
+            // iOS 17+: set navigator.audioSession.type = "playback" so game audio plays even with silent switch on
+            if let Ok(session) = js_sys::Reflect::get(&window().navigator(), &JsValue::from_str("audioSession")) {
+                if !session.is_undefined() && !session.is_null() {
+                    let _ = js_sys::Reflect::set(&session, &JsValue::from_str("type"), &JsValue::from_str("playback"));
+                }
+            }
             let opts = AudioContextOptions::new();
             opts.set_sample_rate(AUDIO_RATE);
             let ctx = AudioContext::new_with_context_options(&opts).or_else(|_| AudioContext::new());
             if let Ok(ctx) = ctx {
                 if let Ok(gain) = ctx.create_gain() {
                     let _ = gain.connect_with_audio_node(&ctx.destination());
+                    // Kick WebKit's audio thread inside the gesture with a 1-sample silent buffer
+                    if let Ok(sil) = ctx.create_buffer(1, 1, ctx.sample_rate()) {
+                        if let Ok(src) = ctx.create_buffer_source() {
+                            src.set_buffer(Some(&sil));
+                            let _ = src.connect_with_audio_node(&gain);
+                            let _ = src.start();
+                        }
+                    }
                     self.audio = Some((ctx, gain));
                     self.apply_volume();
                 }

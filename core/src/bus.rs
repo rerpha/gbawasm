@@ -152,15 +152,46 @@ impl Bus {
         n + s
     }
 
+    #[inline]
+    pub fn seq_cycles(&self, addr: u32, is_32: bool) -> u32 {
+        match (addr >> 24) & 0xFF {
+            0x02 => {
+                if is_32 { 6 } else { 3 }
+            }
+            0x05 | 0x06 => {
+                if is_32 { 2 } else { 1 }
+            }
+            0x08 | 0x09 => {
+                let s = if (self.waitcnt & (1 << 4)) != 0 { 2 } else { 3 };
+                if is_32 { s * 2 } else { s }
+            }
+            0x0A | 0x0B => {
+                let s = if (self.waitcnt & (1 << 7)) != 0 { 2 } else { 5 };
+                if is_32 { s * 2 } else { s }
+            }
+            0x0C | 0x0D => {
+                let s = if (self.waitcnt & (1 << 10)) != 0 { 2 } else { 9 };
+                if is_32 { s * 2 } else { s }
+            }
+            0x0E | 0x0F => 1 + WS_NONSEQ[(self.waitcnt & 3) as usize],
+            _ => 1,
+        }
+    }
+
     pub fn add_cycles(&mut self, mut cycles: u32) {
         while cycles > 0 {
-            let rem_vis = if !self.ppu.hblank_done {
-                crate::ppu::CYCLES_VISIBLE.saturating_sub(self.ppu.line_cycles)
+            let rem_draw = if !self.ppu.render_done {
+                crate::ppu::CYCLES_DRAW.saturating_sub(self.ppu.line_cycles)
+            } else {
+                u32::MAX
+            };
+            let rem_hbl = if !self.ppu.hblank_done {
+                crate::ppu::CYCLES_HBLANK.saturating_sub(self.ppu.line_cycles)
             } else {
                 u32::MAX
             };
             let rem_line = crate::ppu::CYCLES_PER_LINE.saturating_sub(self.ppu.line_cycles);
-            let step = cycles.min(rem_vis.max(1)).min(rem_line.max(1));
+            let step = cycles.min(rem_draw.max(1)).min(rem_hbl.max(1)).min(rem_line.max(1));
 
             self.cycles += step as u64;
             let tm_ovf = self.timers.tick(step, &mut self.irq);
@@ -215,6 +246,8 @@ impl Bus {
 
             let eeprom_write = i == 3 && !is_32 && self.cart.is_eeprom_addr(self.dma.ch[i].cur_dst);
             let eeprom_read = i == 3 && !is_32 && self.cart.is_eeprom_addr(self.dma.ch[i].cur_src);
+            let is_rom = |a: u32| (0x0800_0000..0x0E00_0000).contains(&a);
+            let mut rom_burst: Option<u32> = None;
 
             let mut preempted = false;
             while self.dma.ch[i].cur_count > 0 {
@@ -222,38 +255,71 @@ impl Bus {
                 let rem = self.dma.ch[i].cur_count;
                 let saddr = self.dma.ch[i].cur_src;
                 let daddr = self.dma.ch[i].cur_dst;
-                // Game Pak ROM addresses (0x08000000..0x0DFFFFFF) always increment during DMA
-                let eff_src_delta = if (0x0800_0000..0x0E00_0000).contains(&saddr) { step } else { src_delta };
-                // Advance pointers before the write so a mid-transfer self-re-enable sees its new state cleanly
+                // Game Pak ROM addresses (0x08000000..0x0DFFFFFF) always increment on a burst
+                let eff_src_delta = if is_rom(saddr) { step } else { src_delta };
                 self.dma.ch[i].cur_src = saddr.wrapping_add(eff_src_delta as u32);
                 self.dma.ch[i].cur_dst = daddr.wrapping_add(dst_delta as u32);
 
+                if !eeprom_write && !eeprom_read && !is_rom(saddr) && !is_rom(daddr) {
+                    rom_burst = None;
+                }
+
                 if is_32 {
-                    if saddr >= 0x0200_0000 {
-                        self.dma.ch[i].latch = self.read32(saddr & !3);
+                    let eff_s = if is_rom(saddr) {
+                        let r = *rom_burst.get_or_insert(saddr & !3);
+                        rom_burst = Some(r.wrapping_add(4));
+                        r
+                    } else {
+                        saddr & !3
+                    };
+                    if eff_s >= 0x0200_0000 {
+                        self.dma.ch[i].latch = self.read32(eff_s);
                     }
                     let v = self.dma.ch[i].latch;
                     self.open_bus = v;
-                    self.write32(daddr & !3, v);
+                    let eff_d = if is_rom(daddr) {
+                        let r = *rom_burst.get_or_insert(daddr & !3);
+                        rom_burst = Some(r.wrapping_add(4));
+                        r
+                    } else {
+                        daddr & !3
+                    };
+                    self.write32(eff_d, v);
+                    total_cycles = total_cycles.saturating_add(self.seq_cycles(eff_s, true) + self.seq_cycles(eff_d, true));
                 } else if eeprom_write {
                     let v = self.read16(saddr & !1);
                     self.dma.ch[i].latch = (v as u32) | ((v as u32) << 16);
                     self.cart.eeprom_push_bit((v & 1) as u8, rem);
+                    total_cycles = total_cycles.saturating_add(2);
                 } else if eeprom_read {
                     let v = self.cart.eeprom_read_bit();
                     self.dma.ch[i].latch = (v as u32) | ((v as u32) << 16);
                     self.write16(daddr & !1, v);
+                    total_cycles = total_cycles.saturating_add(2);
                 } else {
-                    if saddr >= 0x0200_0000 {
-                        let v = self.read16(saddr & !1) as u32;
+                    let eff_s = if is_rom(saddr) {
+                        let r = *rom_burst.get_or_insert(saddr & !1);
+                        rom_burst = Some(r.wrapping_add(2));
+                        r
+                    } else {
+                        saddr & !1
+                    };
+                    if eff_s >= 0x0200_0000 {
+                        let v = self.read16(eff_s) as u32;
                         self.dma.ch[i].latch = v | (v << 16);
                     }
-                    let v = (self.dma.ch[i].latch >> ((daddr & 2) * 8)) as u16;
+                    let eff_d = if is_rom(daddr) {
+                        let r = *rom_burst.get_or_insert(daddr & !1);
+                        rom_burst = Some(r.wrapping_add(2));
+                        r
+                    } else {
+                        daddr & !1
+                    };
+                    let v = (self.dma.ch[i].latch >> ((eff_d & 2) * 8)) as u16;
                     self.open_bus = self.dma.ch[i].latch;
-                    self.write16(daddr & !1, v);
+                    self.write16(eff_d, v);
+                    total_cycles = total_cycles.saturating_add(self.seq_cycles(eff_s, false) + self.seq_cycles(eff_d, false));
                 }
-
-                total_cycles = total_cycles.saturating_add(if is_32 { 2 } else { 1 });
 
                 // Self-disable mid-transfer stops immediately without completion IRQ
                 if !self.dma.ch[i].enabled() {

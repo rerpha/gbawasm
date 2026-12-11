@@ -8,7 +8,7 @@ use gbawasm_core::Gba;
 fn demo_rom_renders_expected_pixels() {
     let mut g = Gba::new();
     g.load_rom(&demo_rom(), false, false).unwrap();
-    for _ in 0..5 {
+    for _ in 0..12 {
         g.run_frame();
     }
     let mut rgba = vec![];
@@ -25,7 +25,7 @@ fn demo_rom_renders_expected_pixels() {
 fn controller_demo_lights_every_button_and_plays_sound() {
     let mut g = Gba::new();
     g.load_rom(&controller_demo_rom(), false, false).unwrap();
-    for _ in 0..6 {
+    for _ in 0..16 {
         g.run_frame();
     }
     let px = |g: &Gba, x: u32, y: u32| g.bus.ppu.fb[(y * 240 + x) as usize];

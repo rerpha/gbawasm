@@ -227,7 +227,10 @@ pub fn demo_rom() -> Vec<u8> {
     // Enable VBlank IRQ so VBlankIntrWait works
     a.li(R1, 1 << 3);
     a.strh(R1, R0, 4); // DISPSTAT VBlank IRQ
+    // Enable fast ROM waitstates + prefetch (WAITCNT = 0x4317)
     a.li(R2, 0x0400_0200);
+    a.li(R1, 0x4317);
+    a.strh(R1, R2, 4);
     a.mov_imm(R1, 1);
     a.strh(R1, R2, 0); // IE = VBlank
     a.strh(R1, R2, 8); // IME = 1
@@ -321,6 +324,8 @@ pub fn controller_demo_rom() -> Vec<u8> {
     a.li(R1, 1 << 3);
     a.strh(R1, R0, 4);
     a.li(R2, 0x0400_0200);
+    a.li(R1, 0x4317);
+    a.strh(R1, R2, 4);
     a.mov_imm(R1, 1);
     a.strh(R1, R2, 0);
     a.strh(R1, R2, 8);

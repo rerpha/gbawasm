@@ -7,7 +7,8 @@ use crate::state::Snap;
 pub const SCREEN_W: usize = 240;
 pub const SCREEN_H: usize = 160;
 pub const LINES_PER_FRAME: u16 = 228;
-pub const CYCLES_VISIBLE: u32 = 960;
+pub const CYCLES_DRAW: u32 = 960;
+pub const CYCLES_HBLANK: u32 = 1006;
 pub const CYCLES_PER_LINE: u32 = 1232;
 
 pub const PRAM_SIZE: usize = 1024;
@@ -51,6 +52,7 @@ pub struct Ppu {
     pub bldy: u16,
 
     pub line_cycles: u32,
+    pub render_done: bool,
     pub hblank_done: bool,
     pub frame_count: u64,
 
@@ -93,6 +95,7 @@ impl Ppu {
             bldalpha: 0,
             bldy: 0,
             line_cycles: 0,
+            render_done: false,
             hblank_done: false,
             frame_count: 0,
             pram: vec![0; PRAM_SIZE],
@@ -152,15 +155,21 @@ impl Ppu {
 
     pub fn tick(&mut self, cycles: u32, irq: &mut Irq, dma: &mut Dma) {
         self.line_cycles += cycles;
-        if !self.hblank_done && self.line_cycles >= CYCLES_VISIBLE {
-            self.hblank_done = true;
-            self.dispstat |= 1 << 1; // HBlank flag
+        if !self.render_done && self.line_cycles >= CYCLES_DRAW {
+            self.render_done = true;
             if self.vcount < SCREEN_H as u16 {
                 self.render_scanline(self.vcount as usize);
                 for i in 0..2 {
                     self.ref_x[i] = self.ref_x[i].wrapping_add(self.bgpb[i] as i32);
                     self.ref_y[i] = self.ref_y[i].wrapping_add(self.bgpd[i] as i32);
                 }
+            }
+        }
+
+        if !self.hblank_done && self.line_cycles >= CYCLES_HBLANK {
+            self.hblank_done = true;
+            self.dispstat |= 1 << 1; // HBlank flag sets at cycle 1006 (46 cycles after pixel 239)
+            if self.vcount < SCREEN_H as u16 {
                 dma.trigger(TIMING_HBLANK);
             }
             dma.trigger_video_capture(self.vcount);
@@ -171,6 +180,7 @@ impl Ppu {
 
         if self.line_cycles >= CYCLES_PER_LINE {
             self.line_cycles -= CYCLES_PER_LINE;
+            self.render_done = false;
             self.hblank_done = false;
             self.dispstat &= !(1 << 1);
             self.vcount = (self.vcount + 1) % LINES_PER_FRAME;
@@ -754,6 +764,7 @@ impl Ppu {
         if s.is_loading() {
             self.vcount %= LINES_PER_FRAME;
             self.line_cycles = self.line_cycles.min(CYCLES_PER_LINE);
+            self.render_done = self.line_cycles >= CYCLES_DRAW;
         }
     }
 }

@@ -85,6 +85,9 @@ check(
 // BGR555 expand: ON = (31, 26, 6) -> [255, 214, 49], OFF = (5, 6, 9) -> [41, 49, 74]
 const BTN_A = { x: 206, y: 76, on: [255, 214, 49], off: [41, 49, 74] };
 const BTN_B = { x: 184, y: 88, on: [255, 214, 49], off: [41, 49, 74] };
+const BTN_LEFT = { x: 24, y: 82, on: [255, 214, 49], off: [41, 49, 74] };
+const BTN_RIGHT = { x: 56, y: 82, on: [255, 214, 49], off: [41, 49, 74] };
+const BTN_UP = { x: 40, y: 66, on: [255, 214, 49], off: [41, 49, 74] };
 const BTN_START = { x: 132, y: 132, on: [255, 214, 49], off: [41, 49, 74] };
 const isPx = async (b, which) => JSON.stringify(await canvasPx(b.x, b.y)) === JSON.stringify(b[which]);
 
@@ -95,30 +98,79 @@ check(await waitFor(() => isPx(BTN_A, 'on'), 3000), 'KeyX lights button A on the
 await page.keyboard.up('KeyX');
 check(await waitFor(() => isPx(BTN_A, 'off'), 3000), 'releasing KeyX dims button A');
 
-// On-screen touch controls: tap A, slide finger onto B, lift finger
+// GBA SP touch deck: A -> swipe across B+A bridge (both held!) -> B -> lift, plus 8-way D-pad Left+Up diagonal!
 await page.click('#btn-touch');
 await page.evaluate(() => {
-  const aEl = document.querySelector('#touch [data-btn="1"]');
+  const ab = document.querySelector('#ab-pad');
+  const aEl = document.querySelector('#btn-a');
   const ra = aEl.getBoundingClientRect();
-  aEl.dispatchEvent(new PointerEvent('pointerdown', {
-    pointerId: 7, bubbles: true, cancelable: true, clientX: ra.left + ra.width / 2, clientY: ra.top + ra.height / 2,
+  ab.dispatchEvent(new PointerEvent('pointerdown', {
+    pointerId: 7, pointerType: 'mouse', bubbles: true, cancelable: true,
+    clientX: ra.left + ra.width / 2, clientY: ra.top + ra.height / 2,
   }));
 });
-check(await waitFor(() => isPx(BTN_A, 'on'), 3000), 'touch pointerdown on A lights A');
+check(await waitFor(() => isPx(BTN_A, 'on'), 3000), 'touch on A lights A');
+
 await page.evaluate(() => {
-  const aEl = document.querySelector('#touch [data-btn="1"]');
-  const bEl = document.querySelector('#touch [data-btn="2"]');
+  const ab = document.querySelector('#ab-pad');
+  const aEl = document.querySelector('#btn-a');
+  const bEl = document.querySelector('#btn-b');
+  const ra = aEl.getBoundingClientRect(), rb = bEl.getBoundingClientRect();
+  ab.dispatchEvent(new PointerEvent('pointermove', {
+    pointerId: 7, pointerType: 'mouse', bubbles: true, cancelable: true,
+    clientX: (ra.left + ra.width / 2 + rb.left + rb.width / 2) / 2,
+    clientY: (ra.top + ra.height / 2 + rb.top + rb.height / 2) / 2,
+  }));
+});
+check(await waitFor(async () => (await isPx(BTN_A, 'on')) && (await isPx(BTN_B, 'on')), 3000), 'bridge between B and A activates B+A simultaneously');
+
+await page.evaluate(() => {
+  const ab = document.querySelector('#ab-pad');
+  const bEl = document.querySelector('#btn-b');
   const rb = bEl.getBoundingClientRect();
-  aEl.dispatchEvent(new PointerEvent('pointermove', {
-    pointerId: 7, bubbles: true, cancelable: true, clientX: rb.left + rb.width / 2, clientY: rb.top + rb.height / 2,
+  ab.dispatchEvent(new PointerEvent('pointermove', {
+    pointerId: 7, pointerType: 'mouse', bubbles: true, cancelable: true,
+    clientX: rb.left + rb.width * 0.25, clientY: rb.top + rb.height * 0.75,
   }));
 });
-check(await waitFor(async () => (await isPx(BTN_B, 'on')) && (await isPx(BTN_A, 'off')), 3000), 'sliding finger from A to B switches held button');
+check(await waitFor(async () => (await isPx(BTN_B, 'on')) && (await isPx(BTN_A, 'off')), 3000), 'continuing swipe onto B switches to B only');
+
 await page.evaluate(() => {
-  const aEl = document.querySelector('#touch [data-btn="1"]');
-  aEl.dispatchEvent(new PointerEvent('pointerup', { pointerId: 7, bubbles: true, cancelable: true }));
+  document.querySelector('#ab-pad').dispatchEvent(new PointerEvent('pointerup', {
+    pointerId: 7, pointerType: 'mouse', bubbles: true, cancelable: true,
+  }));
 });
 check(await waitFor(() => isPx(BTN_B, 'off'), 3000), 'lifting finger releases B');
+
+// 8-way D-pad: upper-left diagonal holds LEFT + UP simultaneously, swiping to upper-right switches to RIGHT + UP!
+await page.evaluate(() => {
+  const dp = document.querySelector('#dpad-pad');
+  const r = dp.getBoundingClientRect();
+  dp.dispatchEvent(new PointerEvent('pointerdown', {
+    pointerId: 9, pointerType: 'mouse', bubbles: true, cancelable: true,
+    clientX: r.left + r.width * 0.22, clientY: r.top + r.height * 0.22,
+  }));
+});
+check(await waitFor(async () => (await isPx(BTN_LEFT, 'on')) && (await isPx(BTN_UP, 'on')), 3000), 'D-pad upper-left zone holds Left+Up simultaneously');
+
+await page.evaluate(() => {
+  const dp = document.querySelector('#dpad-pad');
+  const r = dp.getBoundingClientRect();
+  dp.dispatchEvent(new PointerEvent('pointermove', {
+    pointerId: 9, pointerType: 'mouse', bubbles: true, cancelable: true,
+    clientX: r.left + r.width * 0.78, clientY: r.top + r.height * 0.22,
+  }));
+});
+check(
+  await waitFor(async () => (await isPx(BTN_RIGHT, 'on')) && (await isPx(BTN_UP, 'on')) && (await isPx(BTN_LEFT, 'off')), 3000),
+  'swiping D-pad to upper-right immediately switches to Right+Up',
+);
+
+await page.evaluate(() => {
+  document.querySelector('#dpad-pad').dispatchEvent(new PointerEvent('pointerup', {
+    pointerId: 9, pointerType: 'mouse', bubbles: true, cancelable: true,
+  }));
+});
 await page.click('#btn-touch');
 
 // Save state (F5) while Start is held, release Start, Load state (F9) -> Start is lit on canvas immediately!

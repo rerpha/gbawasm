@@ -292,13 +292,18 @@ impl Cpu {
         }
 
         if bus.irq.halted {
-            let rem_vis = if !bus.ppu.hblank_done {
-                crate::ppu::CYCLES_VISIBLE.saturating_sub(bus.ppu.line_cycles)
+            let rem_draw = if !bus.ppu.render_done {
+                crate::ppu::CYCLES_DRAW.saturating_sub(bus.ppu.line_cycles)
+            } else {
+                u32::MAX
+            };
+            let rem_hbl = if !bus.ppu.hblank_done {
+                crate::ppu::CYCLES_HBLANK.saturating_sub(bus.ppu.line_cycles)
             } else {
                 u32::MAX
             };
             let rem_line = crate::ppu::CYCLES_PER_LINE.saturating_sub(bus.ppu.line_cycles);
-            return rem_vis.min(rem_line).clamp(1, 64);
+            return rem_draw.min(rem_hbl).min(rem_line).clamp(1, 64);
         }
 
         self.branched = false;
@@ -320,16 +325,20 @@ impl Cpu {
 
         let cycles = if self.thumb() {
             let op = self.pipeline[0] as u16;
-            let c = self.exec_thumb(op, bus);
+            let mut c = self.exec_thumb(op, bus);
             if !self.branched {
-                self.advance_thumb_pipeline(bus);
+                c += self.advance_thumb_pipeline(bus);
+            } else {
+                c += bus.seq_cycles(self.next_exec_pc(), false).saturating_sub(1);
             }
             c
         } else {
             let op = self.pipeline[0];
-            let c = if self.cond_ok(op >> 28) { self.exec_arm(op, bus) } else { 1 };
+            let mut c = if self.cond_ok(op >> 28) { self.exec_arm(op, bus) } else { 1 };
             if !self.branched {
-                self.advance_arm_pipeline(bus);
+                c += self.advance_arm_pipeline(bus);
+            } else {
+                c += bus.seq_cycles(self.next_exec_pc(), true).saturating_sub(1);
             }
             if !bus.custom_bios {
                 match exec_pc {
@@ -347,7 +356,7 @@ impl Cpu {
     }
 
     #[inline]
-    fn advance_arm_pipeline(&mut self, bus: &mut Bus) {
+    fn advance_arm_pipeline(&mut self, bus: &mut Bus) -> u32 {
         let fetch_addr = self.gpr[15] & !3;
         bus.cpu_pc = fetch_addr;
         let next = bus.read32(fetch_addr);
@@ -355,10 +364,11 @@ impl Cpu {
         self.pipeline[1] = next;
         self.gpr[15] = fetch_addr.wrapping_add(4);
         bus.open_bus = next;
+        bus.seq_cycles(fetch_addr, true).saturating_sub(1)
     }
 
     #[inline]
-    fn advance_thumb_pipeline(&mut self, bus: &mut Bus) {
+    fn advance_thumb_pipeline(&mut self, bus: &mut Bus) -> u32 {
         let fetch_addr = self.gpr[15] & !1;
         bus.cpu_pc = fetch_addr;
         let next = bus.read16(fetch_addr) as u32;
@@ -366,6 +376,7 @@ impl Cpu {
         self.pipeline[1] = next;
         self.gpr[15] = fetch_addr.wrapping_add(2);
         bus.open_bus = next | (next << 16);
+        bus.seq_cycles(fetch_addr, false).saturating_sub(1)
     }
 
     #[inline]

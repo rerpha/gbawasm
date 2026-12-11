@@ -5,7 +5,7 @@
 //! directions. Cartridge ROM and `.sav` backup memory live outside a state.
 
 pub const MAGIC: &[u8; 8] = b"GBASTATE";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MIN_VERSION: u32 = 1;
 
 enum Mode<'a> {

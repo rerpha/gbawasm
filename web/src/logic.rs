@@ -183,6 +183,52 @@ pub fn stick_to_dpad(x: f64, y: f64) -> u16 {
     b
 }
 
+/// 8-way touch D-pad hit test: `(nx, ny)` is offset from D-pad center divided
+/// by D-pad radius (`-1..+1` inside the pad). Supports simultaneous diagonals
+/// (`LEFT | UP`, etc.) with wide 49° diagonal zones and a small center pivot deadzone.
+pub fn dpad_octant(nx: f64, ny: f64) -> u16 {
+    let r = (nx * nx + ny * ny).sqrt();
+    if !(0.14..=1.38).contains(&r) {
+        return 0;
+    }
+    // sin(20.5°) ≈ 0.35 -> 41° cardinal sectors, 49° diagonal sectors!
+    let thresh = 0.35 * r;
+    let mut mask = 0;
+    if nx < -thresh {
+        mask |= LEFT;
+    }
+    if nx > thresh {
+        mask |= RIGHT;
+    }
+    if ny < -thresh {
+        mask |= UP;
+    }
+    if ny > thresh {
+        mask |= DOWN;
+    }
+    mask
+}
+
+/// GBA SP B+A cluster hit test: expanded 1.45× radius lets a single thumb on the
+/// bridge between B and A hold `B | A` simultaneously, or swipe smoothly across them.
+pub fn ab_chord(px: f64, py: f64, bx: f64, by: f64, ax: f64, ay: f64, radius: f64) -> u16 {
+    let hit_r2 = (radius * 1.45).powi(2);
+    let db2 = (px - bx).powi(2) + (py - by).powi(2);
+    let da2 = (px - ax).powi(2) + (py - ay).powi(2);
+    let mut mask = 0;
+    if db2 <= hit_r2 {
+        mask |= B;
+    }
+    if da2 <= hit_r2 {
+        mask |= A;
+    }
+    mask
+}
+
+pub fn rect_hit(px: f64, py: f64, left: f64, top: f64, width: f64, height: f64, pad: f64) -> bool {
+    px >= left - pad && px <= left + width + pad && py >= top - pad && py <= top + height + pad
+}
+
 // ------------------------------------------------------------------ files & saves
 #[derive(Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -353,6 +399,19 @@ mod tests {
         assert_eq!(gamepad_button(9), Some(START));
         assert_eq!(stick_to_dpad(-0.8, 0.8), LEFT | DOWN);
         assert_eq!(stick_to_dpad(0.2, -0.2), 0);
+
+        // 8-way D-pad: cardinals, simultaneous diagonals, center deadzone, outer bound
+        assert_eq!(dpad_octant(0.0, 0.05), 0, "pivot deadzone");
+        assert_eq!(dpad_octant(-0.8, 0.0), LEFT);
+        assert_eq!(dpad_octant(0.0, -0.8), UP);
+        assert_eq!(dpad_octant(-0.6, -0.6), LEFT | UP, "upper-left diagonal");
+        assert_eq!(dpad_octant(0.6, 0.6), RIGHT | DOWN, "lower-right diagonal");
+        assert_eq!(dpad_octant(2.0, 0.0), 0, "outside D-pad halo");
+
+        // B+A chord: B alone, A alone, and bridge between B (0, 20) and A (42, 0) with r=20
+        assert_eq!(ab_chord(0.0, 20.0, 0.0, 20.0, 42.0, 0.0, 20.0), B);
+        assert_eq!(ab_chord(42.0, 0.0, 0.0, 20.0, 42.0, 0.0, 20.0), A);
+        assert_eq!(ab_chord(21.0, 10.0, 0.0, 20.0, 42.0, 0.0, 20.0), B | A, "bridge activates B+A together");
     }
 
     #[test]
