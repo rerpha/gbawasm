@@ -120,9 +120,9 @@ fn setup_vram_and_palettes() {
             mmio_write16(sb_stars + i, star_t | (3 << 12));
             mmio_write16(sb_neb + i, 5 | (3 << 12));
 
-            let arena_edge = tx == 0 || ty == 0 || tx == 31 || ty == 31;
-            let circuit = ((tx ^ ty) & 3) == 0;
-            let ft = if arena_edge { 3 } else if circuit { 2 } else { 1 };
+            let arena_edge = tx == 0 || ty == 0 || tx == 29 || ty == 19;
+            let circuit = tx < 30 && ty < 20 && ((tx * 3 + ty * 5) & 7) == 0;
+            let ft = if tx >= 30 || ty >= 20 { 0 } else if arena_edge { 3 } else if circuit { 2 } else { 0 };
             mmio_write16(sb_floor + i, ft | (2 << 12));
             mmio_write16(sb_hud + i, 0);
         }
@@ -389,8 +389,8 @@ pub extern "C" fn __gba_main() -> ! {
 
         match screen {
             Screen::Title => {
-                mmio_write16(BG1HOFS, (frame / 2) as u16);
-                mmio_write16(BG1VOFS, (frame / 3) as u16);
+                // Show starfield + nebula + HUD + sprites on title (hide BG1 arena border)
+                mmio_write16(DISPCNT, (1 << 6) | (1 << 8) | (1 << 10) | (1 << 11) | (1 << 12));
 
                 // Orbiting demo sprites on title screen
                 let a = (frame * 2) as u8;
@@ -427,6 +427,7 @@ pub extern "C" fn __gba_main() -> ! {
             }
 
             Screen::SoundDeck => {
+                mmio_write16(DISPCNT, (1 << 6) | (1 << 8) | (1 << 10) | (1 << 11) | (1 << 12));
                 if (held & (KEY_SELECT | KEY_START)) == (KEY_SELECT | KEY_START) || (pressed & KEY_B) != 0 {
                     clear_hud();
                     screen = Screen::Title;
@@ -470,6 +471,9 @@ pub extern "C" fn __gba_main() -> ! {
             }
 
             Screen::Play => {
+                mmio_write16(DISPCNT, (1 << 6) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12));
+                mmio_write16(BG1HOFS, 0);
+                mmio_write16(BG1VOFS, 0);
                 if (held & (KEY_SELECT | KEY_START)) == (KEY_SELECT | KEY_START) {
                     clear_hud();
                     hide_all_sprites();
@@ -499,9 +503,6 @@ pub extern "C" fn __gba_main() -> ! {
                 let move_spd = if mx != 0 && my != 0 { (spd * 181) >> 8 } else { spd };
                 px = (px + mx * move_spd).clamp(16 * 256, 224 * 256);
                 py = (py + my * move_spd).clamp(20 * 256, 144 * 256);
-
-                mmio_write16(BG1HOFS, (px >> 9) as u16);
-                mmio_write16(BG1VOFS, (py >> 9) as u16);
 
                 if (pressed & KEY_B) != 0 && dash_cd == 0 {
                     dash_timer = 30;

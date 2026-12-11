@@ -384,6 +384,7 @@ impl App {
         a.keys = 0;
         a.touch = 0;
         a.fast_key = false;
+        a.audio_time = 0.0;
         a.ensure_audio();
         show("start", false);
         show("toolbar", true);
@@ -392,6 +393,8 @@ impl App {
         set_text("btn-pause", "⏸ Pause");
         document().set_title(&format!("{} — gbawasm", name));
         toast(&format!("Starting {}", name), "ok");
+        drop(a);
+        refresh_slot_labels(&app);
     }
 
     pub(crate) fn eject(&mut self) {
@@ -411,7 +414,7 @@ impl App {
         set_disabled("start-btn", true);
         show("start", true);
         show("toolbar", false);
-        let _ = document().body().unwrap().class_list().remove_2("playing", "menu-open");
+        let _ = document().body().unwrap().class_list().remove_3("playing", "menu-open", "immersive");
         show("paused", false);
         set_text("fps", "");
         document().set_title("gbawasm — Game Boy Advance emulator in your browser");
@@ -491,6 +494,24 @@ impl App {
     }
 }
 
+pub(crate) fn refresh_slot_labels(app: &Shared) {
+    let (prefix, db) = {
+        let a = app.borrow();
+        let Some(db) = a.db.clone() else { return };
+        (a.save_key.clone().unwrap_or_else(|| "rom".into()), db)
+    };
+    spawn_local(async move {
+        let options = el("slot").query_selector_all("option").unwrap();
+        for idx in 0..4u32 {
+            let slot_num = idx + 1;
+            let has = idb::get_bytes(&db, &format!("state/{}/{}", prefix, slot_num)).await.is_some();
+            if let Some(opt) = options.item(idx) {
+                opt.set_text_content(Some(&if has { format!("Slot {} ●", slot_num) } else { format!("Slot {}", slot_num) }));
+            }
+        }
+    });
+}
+
 // ------------------------------------------------------------------ actions
 pub(crate) async fn save_state(app: Shared) {
     let (key, data, db) = {
@@ -503,7 +524,10 @@ pub(crate) async fn save_state(app: Shared) {
     };
     let Some(db) = db else { return toast("Save states need IndexedDB (unavailable)", "bad") };
     match idb::put_bytes(&db, &key, &data).await {
-        Ok(()) => toast(&format!("Saved to slot {}", key.rsplit('/').next().unwrap_or("?")), "ok"),
+        Ok(()) => {
+            refresh_slot_labels(&app);
+            toast(&format!("Saved to slot {}", key.rsplit('/').next().unwrap_or("?")), "ok");
+        }
         Err(_) => toast("Saving failed (storage full?)", "bad"),
     }
 }

@@ -1290,7 +1290,11 @@ impl Cpu {
                         let ret = self.current_pc.wrapping_add(2);
                         self.take_exception(MODE_SVC, 0x0000_0008, ret, bus);
                         3
-                    } else if cond < 0xE && self.cond_ok(cond) {
+                    } else if cond == 0xE {
+                        let ret = self.current_pc.wrapping_add(2);
+                        self.take_exception(MODE_UND, 0x0000_0004, ret, bus);
+                        3
+                    } else if self.cond_ok(cond) {
                         let off = ((op as i8 as i32) << 1) as u32;
                         let dst = self.gpr[15].wrapping_add(off);
                         self.branch_thumb(dst, bus);

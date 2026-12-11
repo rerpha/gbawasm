@@ -224,6 +224,15 @@ fn greenswap_bitmap_vram_mirror_haltcnt_protection_and_rom_dma_increment() {
     g.bus.step_dma();
     assert_eq!(g.bus.read32(0x0200_0000), 0x4433_2211);
     assert_eq!(g.bus.read32(0x0200_0004), 0x8877_6655, "ROM DMA incremented despite Fixed src_ctrl");
+
+    // 5. Thumb 0xDExx triggers Undefined Instruction exception (returns cleanly via free BIOS 0x04 vector)
+    g.bus.write16(0x0300_0000, 0xDE00);
+    g.bus.write16(0x0300_0002, 0x2042); // MOV R0, #0x42
+    g.cpu.branch_thumb(0x0300_0000, &mut g.bus);
+    g.step(); // 0xDE00 -> UND vector 0x04
+    g.step(); // 0x04: MOVS PC, LR -> back to Thumb 0x03000002
+    g.step(); // MOV R0, #0x42
+    assert_eq!(g.cpu.gpr[0], 0x42);
 }
 
 #[test]

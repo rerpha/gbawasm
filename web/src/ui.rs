@@ -213,10 +213,22 @@ fn toolbar(app: &Shared) {
         a.settings.save();
     });
     on_id("btn-full", "click", |_| {
-        let _ = el("screen-wrap").request_fullscreen();
+        if document().fullscreen_element().is_some() {
+            document().exit_fullscreen();
+        } else if document().fullscreen_enabled() {
+            if el("screen-wrap").request_fullscreen().is_err() {
+                body_class("immersive", None);
+            }
+        } else {
+            // Fallback for iPhone Safari where Fullscreen API on <div> is unavailable
+            body_class("immersive", None);
+        }
     });
     on_id("btn-menu", "click", |_| {
         body_class("menu-open", None);
+    });
+    on_id("screen-wrap", "pointerdown", |_| {
+        body_class("menu-open", Some(false));
     });
     on_id("toolbar", "click", |e| {
         let target = e.target().and_then(|t| t.dyn_into::<Element>().ok());
@@ -413,6 +425,7 @@ fn touch_controls(app: &Shared) {
         on_active(&touch_el, ev, move |e| {
             let Ok(te) = e.dyn_into::<web_sys::TouchEvent>() else { return };
             te.prevent_default();
+            body_class("menu-open", Some(false));
             let list = te.touches();
             let mut mask = 0u16;
             for i in 0..list.length() {
@@ -504,6 +517,7 @@ fn keyboard(app: &Shared) {
                 spawn_local(load_state(app.clone()));
             }
             "Escape" if running => {
+                let _ = body_class("immersive", Some(false));
                 let mut a = app.borrow_mut();
                 let p = !a.paused;
                 a.set_paused(p);
